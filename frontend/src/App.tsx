@@ -150,6 +150,38 @@ export default function App() {
     }
   }
 
+  function handleSuggestFix(quarantineId: number) {
+    try {
+      const current = JSON.parse(patchDrafts[quarantineId] ?? "{}") as Record<string, unknown>;
+      const patched: Record<string, unknown> =
+        typeof current === "object" && current !== null && !Array.isArray(current)
+          ? { ...current }
+          : {};
+      if (!patched.idempotency_key || typeof patched.idempotency_key !== "string") {
+        patched.idempotency_key = `patched-q-${quarantineId}`;
+      }
+      if (!patched.device_id || typeof patched.device_id !== "string") {
+        patched.device_id = "legacy-patched-01";
+      }
+      if (!patched.site_code || typeof patched.site_code !== "string") {
+        patched.site_code = "BLR-WH-01";
+      }
+      if (typeof patched.payload !== "object" || patched.payload === null || Array.isArray(patched.payload)) {
+        patched.payload = { legacy_raw: patched.payload ?? null };
+      }
+      setPatchDrafts((prev) => ({ ...prev, [quarantineId]: JSON.stringify(patched, null, 2) }));
+      setBanner({
+        kind: "info",
+        text: `Inserted missing required fields in Quarantine #${quarantineId}. Review JSON and click Patch & Replay.`,
+      });
+    } catch {
+      setBanner({
+        kind: "error",
+        text: "Draft JSON is syntactically invalid; fix JSON syntax before inserting fields.",
+      });
+    }
+  }
+
   async function handleDecision(insightId: number, decision: "approved" | "rejected") {
     try {
       await submitReviewDecision(ctx, insightId, decision, `Reviewed via Ops Console (${role})`);
@@ -399,6 +431,11 @@ export default function App() {
                   <span className="badge warn">{item.status}</span>
                 </div>
                 <p className="subtitle">Reason: {item.error_reason}</p>
+                <p className="subtitle">
+                  Fix the missing/invalid field(s) in the JSON below (or click{" "}
+                  <strong>Insert Missing Fields</strong>), then click{" "}
+                  <strong>Patch &amp; Replay</strong>.
+                </p>
                 <textarea
                   className="json-editor"
                   aria-label={`Quarantine JSON ${item.id}`}
@@ -408,6 +445,13 @@ export default function App() {
                   }
                 />
                 <div className="row-actions">
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => handleSuggestFix(item.id)}
+                  >
+                    Insert Missing Fields
+                  </button>
                   <button type="button" onClick={() => void handleReplay(item.id)}>
                     Patch &amp; Replay
                   </button>
