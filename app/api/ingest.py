@@ -1,6 +1,8 @@
 """Idempotent ingestion, event listing, and PII-redacted tenant export routes."""
 
+import csv
 import hashlib
+import io
 import json
 from typing import Any, Literal
 
@@ -16,6 +18,7 @@ from app.logging_config import logger
 from app.models import ProcessedEvent, QuarantinedEvent, utc_now
 from app.schemas import (
     AuditEvent,
+    BatchIngestSummary,
     EventsListResponse,
     ExportEventsResponse,
     IngestResponse,
@@ -278,4 +281,158 @@ def export_tenant_events(
         tenant_id=context.tenant_id,
         exported_count=len(exported_items),
         items=exported_items,
+    )
+
+
+def _normalize_csv_row(row: dict[str | None, Any]) -> dict[str, Any]:
+    """Normalize a csv.DictReader row into a JSON-serializable AuditEvent candidate."""
+    cleaned: dict[str, Any] = {
+        str(key): val for key, val in row.items() if key is not None and key != ""
+    }
+    raw_payload = cleaned.get("payload")
+    if raw_payload is None or (isinstance(raw_payload, str) and not raw_payload.strip()):
+        cleaned["payload"] = {}
+    elif isinstance(raw_payload, str):
+        try:
+            decoded = json.loads(raw_payload)
+            cleaned["payload"] = decoded
+        except json.JSONDecodeError:
+            # Preserve invalid JSON string so Pydantic routes row cleanly to quarantine.
+            cleaned["payload"] = raw_payload
+    return cleaned
+
+
+def _parse_text_batch(raw_text: str, filename: str = "", content_type: str = "") -> list[Any]:
+    """Parse raw text formatted as JSON array, JSONL lines, or CSV rows."""
+    stripped = raw_text.lstrip("\ufeff \t\r\n").strip()
+    if not stripped:
+        return []
+
+    is_csv_hint = "csv" in content_type or filename.lower().endswith(".csv")
+    if not is_csv_hint and stripped.startswith("["):
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, list):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+
+    first_line = stripped.splitlines()[0].strip()
+    if is_csv_hint or not first_line.startswith("{"):
+        reader = csv.DictReader(io.StringIO(raw_text.lstrip("\ufeff")))
+        if reader.fieldnames is None:
+            return []
+        return [_normalize_csv_row(row) for row in reader]
+
+    items: list[Any] = []
+    for line in stripped.splitlines():
+        line_clean = line.strip()
+        if not line_clean:
+            continue
+        try:
+            items.append(json.loads(line_clean))
+        except json.JSONDecodeError:
+            items.append({"raw_line": line_clean})
+    return items
+
+
+async def _extract_batch_items(request: Request) -> list[Any]:
+    """Extract raw batch items from JSON list, multipart upload, or raw CSV/JSONL body."""
+    content_type = (request.headers.get("content-type") or "").lower()
+
+    if "multipart/form-data" in content_type:
+        form = await request.form()
+        upload = form.get("file")
+        if upload is None:
+            raise HTTPException(status_code=422, detail="Multipart batch requires a 'file' field")
+        if isinstance(upload, str):
+            return _parse_text_batch(upload, content_type=content_type)
+        raw_bytes = await upload.read()
+        filename = getattr(upload, "filename", "") or ""
+        return _parse_text_batch(
+            raw_bytes.decode("utf-8", errors="replace"),
+            filename=filename,
+            content_type=content_type,
+        )
+
+    if "application/json" in content_type:
+        parsed = await parse_json_body(request)
+        if isinstance(parsed, list):
+            return parsed
+        if isinstance(parsed, dict) and isinstance(parsed.get("events"), list):
+            return parsed["events"]
+        raise HTTPException(
+            status_code=422,
+            detail="JSON batch body must be a list of events or {'events': [...]}",
+        )
+
+    raw_bytes = await request.body()
+    raw_text = raw_bytes.decode("utf-8", errors="replace")
+    return _parse_text_batch(raw_text, content_type=content_type)
+
+
+@router.post("/ingest/batch", response_model=BatchIngestSummary)
+async def ingest_batch_events(
+    request: Request,
+    context: OperatorContext = Depends(get_operator_context),
+    db: Session = Depends(get_db),
+) -> BatchIngestSummary:
+    """Ingest a batch of JSON, JSONL, or CSV events with quarantine and conflict tracking."""
+    items = await _extract_batch_items(request)
+
+    total = 0
+    ingested = 0
+    duplicate_ignored = 0
+    conflicts = 0
+    quarantined = 0
+
+    for item in items:
+        total += 1
+        try:
+            event = AuditEvent.model_validate(item)
+        except ValidationError as exc:
+            error_reason = format_validation_error(exc)
+            q_row = QuarantinedEvent(
+                tenant_id=context.tenant_id,
+                raw_payload=item if isinstance(item, dict) else {"raw_item": item},
+                error_reason=error_reason,
+                source_hint=extract_source_hint(item),
+                status="quarantined",
+                created_at=utc_now(),
+            )
+            db.add(q_row)
+            db.commit()
+            quarantined += 1
+            continue
+
+        try:
+            ingest_status, _row = persist_audit_event(db, event, tenant_id=context.tenant_id)
+        except (IdempotencyConflictError, HTTPException):
+            conflicts += 1
+            continue
+
+        if ingest_status == "ingested":
+            ingested += 1
+        else:
+            duplicate_ignored += 1
+
+    logger.info(
+        "Batch ingest completed",
+        extra={
+            "event_data": {
+                "tenant_id": context.tenant_id,
+                "total": total,
+                "ingested": ingested,
+                "duplicate_ignored": duplicate_ignored,
+                "conflicts": conflicts,
+                "quarantined": quarantined,
+            }
+        },
+    )
+    return BatchIngestSummary(
+        total=total,
+        ingested=ingested,
+        duplicate_ignored=duplicate_ignored,
+        conflicts=conflicts,
+        quarantined=quarantined,
     )

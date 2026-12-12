@@ -455,3 +455,29 @@ def serialize_api_key(row: TenantApiKey) -> TenantApiKeyRecord:
         is_active=row.is_active,
         created_at=to_utc_iso(row.created_at),
     )
+
+
+class BulkHealRequest(BaseModel):
+    """Rule-based bulk patch specification for quarantined payloads."""
+
+    field_renames: dict[str, str] = Field(default_factory=dict)
+    default_values: dict[str, Any] = Field(default_factory=dict)
+    limit: int = Field(default=500, ge=1, le=2000)
+
+
+class BulkHealResponse(BaseModel):
+    """Summary returned by POST /quarantine/bulk-heal."""
+
+    matched: int
+    replayed: int
+    still_quarantined: int
+
+
+class BatchIngestSummary(BaseModel):
+    """Summary returned by POST /ingest/batch across JSON, JSONL, or CSV rows."""
+
+    total: int
+    ingested: int
+    duplicate_ignored: int
+    conflicts: int
+    quarantined: int
