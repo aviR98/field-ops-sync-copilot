@@ -49,7 +49,8 @@ const SESSION_STORAGE_KEY = "field_ops_demo_session";
 function loadStoredSession(): DemoSession | null {
   if (typeof window === "undefined") return null;
   try {
-    const raw = window.localStorage.getItem(SESSION_STORAGE_KEY);
+    window.localStorage.removeItem(SESSION_STORAGE_KEY);
+    const raw = window.sessionStorage.getItem(SESSION_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as DemoSession;
     if (parsed?.access_token && parsed?.user?.tenant_id && parsed?.user?.role) {
@@ -531,7 +532,7 @@ export default function App() {
 
   function handleAuthenticated(nextSession: DemoSession) {
     if (typeof window !== "undefined") {
-      window.localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(nextSession));
+      window.sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(nextSession));
     }
     setSelectedInsight(null);
     setSearchHits(null);
@@ -546,6 +547,7 @@ export default function App() {
   function handleSignOut() {
     activeAbortRef.current?.abort();
     if (typeof window !== "undefined") {
+      window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
       window.localStorage.removeItem(SESSION_STORAGE_KEY);
     }
     setSelectedInsight(null);

@@ -10,7 +10,7 @@ import httpx
 
 def _build_demo_events(count: int, seed: int) -> list[tuple[str, dict[str, Any]]]:
     """Build a mix of high-value PII, cooling failure, routine, duplicate, and drifted events."""
-    rng = random.Random(seed)
+    rng = random.Random(seed)  # noqa: S311
     run_tag = int(time.time())
     sites = ("BLR-WH-01", "MUM-ST-14", "DEL-DC-03", "HYD-WH-01", "CHN-ST-02")
     events: list[tuple[str, dict[str, Any]]] = []

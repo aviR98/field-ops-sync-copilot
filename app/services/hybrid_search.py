@@ -15,6 +15,7 @@ from app.services.pii_redactor import redact_pii
 
 EMBEDDING_DIM = 128
 RRF_K = 60
+SQLITE_SEARCH_SCAN_LIMIT = 2000
 
 TOKEN_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 IDENTIFIER_PATTERN = re.compile(r"\b(?:sku|part|item)-[a-z0-9-]{3,16}\b", flags=re.IGNORECASE)
@@ -229,7 +230,7 @@ def _postgres_hybrid_search(
             " ",
             ProcessedEvent.site_code,
             ProcessedEvent.device_id,
-            ProcessedEvent.raw_notes,
+            func.coalesce(ExtractedInsight.redacted_notes, ProcessedEvent.raw_notes),
         ),
     )
     tsq = func.plainto_tsquery("english", cleaned_query)
@@ -327,7 +328,9 @@ def hybrid_search(
     if site_code is not None:
         stmt = stmt.where(ProcessedEvent.site_code == site_code)
 
-    rows = db.execute(stmt).all()
+    rows = db.execute(
+        stmt.order_by(ProcessedEvent.id.desc()).limit(SQLITE_SEARCH_SCAN_LIMIT)
+    ).all()
     if not rows:
         return []
 

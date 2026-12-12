@@ -3,16 +3,18 @@ services:
     image: pgvector/pgvector:pg16
     container_name: field_ops_postgres
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
-      POSTGRES_DB: field_ops
-      POSTGRES_USER: fde_user
-      POSTGRES_PASSWORD: fde_pass
+      POSTGRES_DB: ${POSTGRES_DB:-field_ops}
+      POSTGRES_USER: ${POSTGRES_USER:-fde_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local_dev_pg_pass}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - field_ops_pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U fde_user -d field_ops"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-fde_user} -d $${POSTGRES_DB:-field_ops}"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -23,14 +25,21 @@ services:
       dockerfile: Dockerfile
     container_name: field_ops_api
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     depends_on:
       postgres:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgresql+psycopg://fde_user:fde_pass@postgres:5432/field_ops
+      APP_ENV: local
+      AUTH_MODE: ${AUTH_MODE:-dev_headers}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-fde_user}:${POSTGRES_PASSWORD:-local_dev_pg_pass}@postgres:5432/${POSTGRES_DB:-field_ops}
       CORS_ORIGINS: http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000
+    command: ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
 
   frontend:
     build:
@@ -40,10 +49,14 @@ services:
         VITE_API_BASE_URL: http://localhost:8000
     container_name: field_ops_frontend
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     depends_on:
       - api
     ports:
-      - "3000:80"
+      - "127.0.0.1:3000:8080"
 
 volumes:
   field_ops_pgdata:

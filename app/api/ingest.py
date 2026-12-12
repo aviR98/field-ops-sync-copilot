@@ -26,11 +26,22 @@ from app.schemas import (
     QuarantineAcceptedResponse,
     serialize_processed,
 )
-from app.security import OperatorContext, get_operator_context, record_audit_log, require_roles
+from app.security import (
+    OperatorContext,
+    get_operator_context,
+    rate_limit,
+    record_audit_log,
+    require_roles,
+)
 from app.services.hybrid_search import compute_event_embedding
-from app.services.pii_redactor import redact_pii
+from app.services.pii_redactor import redact_json_values, redact_pii
 
 router = APIRouter(tags=["ingestion"])
+MAX_BATCH_BYTES = 1_048_576
+MAX_BATCH_ITEMS = 500
+MAX_QUARANTINE_BYTES = 32_768
+_ingest_rate_limit = Depends(rate_limit("ingest", "RATE_LIMIT_INGEST_PER_MIN", 3000))
+_batch_rate_limit = Depends(rate_limit("ingest_batch", "RATE_LIMIT_BATCH_PER_MIN", 30))
 
 
 class IdempotencyConflictError(Exception):
@@ -67,14 +78,29 @@ def format_validation_error(exc: ValidationError) -> str:
 
 
 def extract_source_hint(raw_body: Any) -> str | None:
-    """Extract a best-effort source identifier from unvalidated JSON payloads."""
+    """Extract a redacted, control-char-safe source identifier from unvalidated JSON."""
     if not isinstance(raw_body, dict):
         return None
     for key in ("site_code", "device_id", "idempotency_key"):
         val = raw_body.get(key)
         if isinstance(val, str) and val.strip():
-            return f"{key}={val.strip()[:200]}"
+            cleaned = "".join(ch if ord(ch) >= 32 else " " for ch in val.strip()[:200])
+            return f"{key}={redact_pii(cleaned).redacted_text}"
     return None
+
+
+def bound_quarantine_payload(raw_body: Any) -> Any:
+    """Truncate oversized malformed payloads before persisting to dead-letter quarantine."""
+    candidate = raw_body if isinstance(raw_body, (dict, list)) else {"raw_item": raw_body}
+    encoded = json.dumps(candidate, default=str, ensure_ascii=False).encode("utf-8")
+    if len(encoded) <= MAX_QUARANTINE_BYTES:
+        return candidate
+    preview = encoded[:1024].decode("utf-8", errors="replace")
+    return {
+        "_truncated": True,
+        "original_size_bytes": len(encoded),
+        "preview": redact_pii(preview).redacted_text,
+    }
 
 
 async def parse_json_body(request: Request) -> Any:
@@ -89,18 +115,18 @@ def persist_audit_event(
     db: Session,
     event: AuditEvent,
     tenant_id: str,
+    *,
+    auto_commit: bool = True,
 ) -> tuple[Literal["ingested", "duplicate_ignored"], ProcessedEvent]:
     """Insert a new ProcessedEvent or return existing row on matching payload_hash."""
     new_hash = compute_payload_hash(event)
     existing = db.scalar(
-        select(ProcessedEvent).where(ProcessedEvent.idempotency_key == event.idempotency_key)
+        select(ProcessedEvent).where(
+            ProcessedEvent.tenant_id == tenant_id,
+            ProcessedEvent.idempotency_key == event.idempotency_key,
+        )
     )
     if existing is not None:
-        if existing.tenant_id != tenant_id:
-            raise HTTPException(
-                status_code=409,
-                detail="idempotency_key already claimed under another tenant",
-            )
         if existing.payload_hash is not None and existing.payload_hash != new_hash:
             raise IdempotencyConflictError(event.idempotency_key)
         return "duplicate_ignored", existing
@@ -121,32 +147,34 @@ def persist_audit_event(
         ),
         ingested_at=utc_now(),
     )
-    db.add(record)
     try:
-        db.commit()
-        db.refresh(record)
-        return "ingested", record
+        with db.begin_nested():
+            db.add(record)
+            db.flush()
     except IntegrityError as exc:
-        db.rollback()
         concurrent = db.scalar(
-            select(ProcessedEvent).where(ProcessedEvent.idempotency_key == event.idempotency_key)
+            select(ProcessedEvent).where(
+                ProcessedEvent.tenant_id == tenant_id,
+                ProcessedEvent.idempotency_key == event.idempotency_key,
+            )
         )
         if concurrent is None:
             raise
-        if concurrent.tenant_id != tenant_id:
-            raise HTTPException(
-                status_code=409,
-                detail="idempotency_key already claimed under another tenant",
-            ) from exc
         if concurrent.payload_hash is not None and concurrent.payload_hash != new_hash:
             raise IdempotencyConflictError(event.idempotency_key) from exc
         return "duplicate_ignored", concurrent
+
+    if auto_commit:
+        db.commit()
+        db.refresh(record)
+    return "ingested", record
 
 
 @router.post(
     "/ingest",
     response_model=IngestResponse,
     responses={202: {"model": QuarantineAcceptedResponse}},
+    dependencies=[_ingest_rate_limit],
 )
 async def ingest_audit_event(
     request: Request,
@@ -162,7 +190,7 @@ async def ingest_audit_event(
         error_reason = format_validation_error(exc)
         quarantined = QuarantinedEvent(
             tenant_id=context.tenant_id,
-            raw_payload=raw_body,
+            raw_payload=bound_quarantine_payload(raw_body),
             error_reason=error_reason,
             source_hint=extract_source_hint(raw_body),
             status="quarantined",
@@ -239,8 +267,16 @@ def list_processed_events(
         .limit(limit)
     ).all()
 
+    serialized_items: list[ProcessedEventRecord] = []
+    for row in rows:
+        item = serialize_processed(row)
+        if context.role == "field_tech":
+            item.raw_notes = redact_pii(item.raw_notes).redacted_text
+            item.payload = redact_json_values(item.payload)
+        serialized_items.append(item)
+
     return EventsListResponse(
-        items=[serialize_processed(row) for row in rows],
+        items=serialized_items,
         total=total,
         limit=limit,
         offset=offset,
@@ -265,6 +301,7 @@ def export_tenant_events(
     for row in rows:
         serialized = serialize_processed(row)
         serialized.raw_notes = redact_pii(serialized.raw_notes).redacted_text
+        serialized.payload = redact_json_values(serialized.payload)
         exported_items.append(serialized)
 
     record_audit_log(
@@ -346,8 +383,12 @@ async def _extract_batch_items(request: Request) -> list[Any]:
         if upload is None:
             raise HTTPException(status_code=422, detail="Multipart batch requires a 'file' field")
         if isinstance(upload, str):
+            if len(upload.encode("utf-8")) > MAX_BATCH_BYTES:
+                raise HTTPException(status_code=413, detail="Batch upload exceeds 1 MB limit")
             return _parse_text_batch(upload, content_type=content_type)
-        raw_bytes = await upload.read()
+        raw_bytes = await upload.read(MAX_BATCH_BYTES + 1)
+        if len(raw_bytes) > MAX_BATCH_BYTES:
+            raise HTTPException(status_code=413, detail="Batch upload exceeds 1 MB limit")
         filename = getattr(upload, "filename", "") or ""
         return _parse_text_batch(
             raw_bytes.decode("utf-8", errors="replace"),
@@ -367,18 +408,29 @@ async def _extract_batch_items(request: Request) -> list[Any]:
         )
 
     raw_bytes = await request.body()
+    if len(raw_bytes) > MAX_BATCH_BYTES:
+        raise HTTPException(status_code=413, detail="Batch payload exceeds 1 MB limit")
     raw_text = raw_bytes.decode("utf-8", errors="replace")
     return _parse_text_batch(raw_text, content_type=content_type)
 
 
-@router.post("/ingest/batch", response_model=BatchIngestSummary)
+@router.post(
+    "/ingest/batch",
+    response_model=BatchIngestSummary,
+    dependencies=[_batch_rate_limit],
+)
 async def ingest_batch_events(
     request: Request,
-    context: OperatorContext = Depends(get_operator_context),
+    context: OperatorContext = Depends(require_roles("ops_manager", "admin")),
     db: Session = Depends(get_db),
 ) -> BatchIngestSummary:
-    """Ingest a batch of JSON, JSONL, or CSV events with quarantine and conflict tracking."""
+    """Ingest a bounded batch of JSON, JSONL, or CSV events with quarantine tracking."""
     items = await _extract_batch_items(request)
+    if len(items) > MAX_BATCH_ITEMS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Batch exceeds maximum allowed rows ({MAX_BATCH_ITEMS})",
+        )
 
     total = 0
     ingested = 0
@@ -394,7 +446,7 @@ async def ingest_batch_events(
             error_reason = format_validation_error(exc)
             q_row = QuarantinedEvent(
                 tenant_id=context.tenant_id,
-                raw_payload=item if isinstance(item, dict) else {"raw_item": item},
+                raw_payload=bound_quarantine_payload(item),
                 error_reason=error_reason,
                 source_hint=extract_source_hint(item),
                 status="quarantined",

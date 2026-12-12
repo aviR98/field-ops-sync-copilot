@@ -7,6 +7,7 @@ describe("Ops Control Plane E2E Flows", () => {
   const fetchMock = vi.fn();
 
   beforeEach(() => {
+    window.sessionStorage.clear();
     window.localStorage.clear();
     const sampleInsight = {
       id: 3,
@@ -304,6 +305,7 @@ describe("Ops Control Plane E2E Flows", () => {
   });
 
   afterEach(() => {
+    window.sessionStorage.clear();
     window.localStorage.clear();
     vi.unstubAllGlobals();
     fetchMock.mockReset();

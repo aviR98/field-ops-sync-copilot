@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.db import get_db
 from app.models import ErpSyncJob
 from app.schemas import ErpOutboxListResponse, serialize_erp_job
-from app.security import OperatorContext, get_operator_context, record_audit_log, require_roles
+from app.security import OperatorContext, record_audit_log, require_roles
 from app.services.erp_sync import (
     ErpDispatchSummary,
     dispatch_pending_erp_syncs,
@@ -27,7 +27,7 @@ def list_erp_outbox(
     ),
     limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
-    context: OperatorContext = Depends(get_operator_context),
+    context: OperatorContext = Depends(require_roles("ops_manager", "admin")),
     db: Session = Depends(get_db),
 ) -> ErpOutboxListResponse:
     """List tenant-scoped outbound legacy ERP sync jobs."""
@@ -80,10 +80,14 @@ def trigger_erp_dispatch(
 
 
 @router.get("/circuit")
-def get_erp_circuit_status() -> dict[str, object]:
-    """Return current legacy ERP circuit breaker state and failure count."""
+def get_erp_circuit_status(
+    context: OperatorContext = Depends(require_roles("ops_manager", "admin")),
+) -> dict[str, object]:
+    """Return current tenant-isolated legacy ERP circuit breaker state and failure count."""
+    breaker = erp_circuit_breaker.for_tenant(context.tenant_id)
     return {
-        "state": erp_circuit_breaker.state,
-        "consecutive_failures": erp_circuit_breaker.consecutive_failures,
-        "failure_threshold": erp_circuit_breaker.failure_threshold,
+        "tenant_id": context.tenant_id,
+        "state": breaker.state,
+        "consecutive_failures": breaker.consecutive_failures,
+        "failure_threshold": breaker.failure_threshold,
     }

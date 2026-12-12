@@ -25,7 +25,7 @@ from app.schemas import (
     serialize_processed,
     serialize_quarantined,
 )
-from app.security import OperatorContext, get_operator_context, record_audit_log, require_roles
+from app.security import OperatorContext, record_audit_log, require_roles
 
 router = APIRouter(tags=["quarantine"])
 
@@ -38,7 +38,7 @@ def list_quarantined_events(
     ),
     limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
-    context: OperatorContext = Depends(get_operator_context),
+    context: OperatorContext = Depends(require_roles("ops_manager", "admin")),
     db: Session = Depends(get_db),
 ) -> QuarantineListResponse:
     """Return paginated tenant-scoped dead-letter records for inspection and replay."""
@@ -94,7 +94,12 @@ async def replay_quarantined_event(
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail=format_validation_error(exc)) from exc
 
-    ingest_status, processed_row = persist_audit_event(db, event, tenant_id=context.tenant_id)
+    ingest_status, processed_row = persist_audit_event(
+        db,
+        event,
+        tenant_id=context.tenant_id,
+        auto_commit=False,
+    )
     quarantined.status = "replayed"
     quarantined.replayed_at = utc_now()
     record_audit_log(
@@ -110,6 +115,7 @@ async def replay_quarantined_event(
     )
     db.commit()
     db.refresh(quarantined)
+    db.refresh(processed_row)
 
     logger.info(
         "Quarantined event replayed",
@@ -190,7 +196,13 @@ def bulk_heal_quarantined_events(
             continue
 
         try:
-            persist_audit_event(db, event, tenant_id=context.tenant_id)
+            with db.begin_nested():
+                persist_audit_event(
+                    db,
+                    event,
+                    tenant_id=context.tenant_id,
+                    auto_commit=False,
+                )
         except (IdempotencyConflictError, HTTPException) as exc:
             row.error_reason = str(getattr(exc, "detail", exc))
             still_quarantined += 1

@@ -272,7 +272,11 @@ def test_erp_outbox_enqueue_dispatch_and_circuit_breaker(
     # 4. Recover ERP & reset circuit -> webhook delivery succeeds
     erp_circuit_breaker.reset()
     monkeypatch.delenv("ERP_ADAPTER_MODE", raising=False)
-    monkeypatch.setenv("ERP_WEBHOOK_URL", "https://erp.example.internal/work-orders")
+    monkeypatch.setenv("ERP_WEBHOOK_URL", "https://erp.example.com/work-orders")
+    monkeypatch.setattr(
+        "app.url_guard.socket.getaddrinfo",
+        lambda *_a, **_kw: [(2, 1, 6, "", ("93.184.216.34", 443))],
+    )
 
     class WebhookResp:
         content = b'{"erp_ref":"SAP-WO-9910"}'

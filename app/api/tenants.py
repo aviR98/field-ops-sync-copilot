@@ -1,9 +1,10 @@
 """Self-serve tenant extraction rules, BYOM LLM routing, and scoped API key endpoints."""
 
 import secrets
+from datetime import timedelta
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.db import get_db
@@ -20,6 +21,7 @@ from app.schemas import (
 from app.security import OperatorContext, hash_api_key, record_audit_log, require_roles
 
 router = APIRouter(prefix="/tenant", tags=["tenant"])
+MAX_ACTIVE_API_KEYS_PER_TENANT = 25
 
 
 def get_or_default_tenant_config(db: Session, tenant_id: str) -> TenantConfig:
@@ -113,7 +115,27 @@ def create_tenant_api_key(
     db: Session = Depends(get_db),
 ) -> TenantApiKeyCreatedResponse:
     """Create a scoped fops_live_* API key and return its plaintext value once."""
+    active_count = int(
+        db.scalar(
+            select(func.count(TenantApiKey.id)).where(
+                TenantApiKey.tenant_id == context.tenant_id,
+                TenantApiKey.is_active.is_(True),
+            )
+        )
+        or 0
+    )
+    if active_count >= MAX_ACTIVE_API_KEYS_PER_TENANT:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Tenant reached maximum active API keys ({MAX_ACTIVE_API_KEYS_PER_TENANT})",
+        )
+
     raw_key = f"fops_live_{secrets.token_urlsafe(24)}"
+    expires_at = (
+        utc_now() + timedelta(days=payload.expires_in_days)
+        if payload.expires_in_days is not None
+        else None
+    )
     row = TenantApiKey(
         tenant_id=context.tenant_id,
         key_prefix=raw_key[:16],
@@ -121,6 +143,7 @@ def create_tenant_api_key(
         label=payload.label.strip(),
         role=payload.role,
         is_active=True,
+        expires_at=expires_at,
         created_at=utc_now(),
     )
     db.add(row)

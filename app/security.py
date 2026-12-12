@@ -2,12 +2,16 @@
 
 import hashlib
 import os
+import secrets
+import threading
+import time
+from collections import defaultdict, deque
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 import jwt
-from fastapi import Depends, Header, HTTPException
+from fastapi import Depends, Header, HTTPException, Request
 from jwt import InvalidTokenError
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -19,7 +23,67 @@ from app.models import AuditLog, TenantApiKey, utc_now
 OperatorRole = Literal["field_tech", "ops_manager", "admin"]
 VALID_ROLES: tuple[OperatorRole, ...] = ("field_tech", "ops_manager", "admin")
 
-_DEV_FALLBACK_SECRET = "dev-only-local-jwt-secret-change-in-prod"
+_EPHEMERAL_DEV_SECRET = secrets.token_urlsafe(32)
+_PLACEHOLDER_SECRET_MARKERS: tuple[str, ...] = (
+    "replace-with-",
+    "change-in-prod",
+    "change-me",
+    "dev-only-",
+)
+_ALLOWED_JWT_ALGORITHMS: frozenset[str] = frozenset(
+    {"HS256", "HS384", "HS512", "RS256", "RS384", "RS512", "ES256", "ES384"}
+)
+
+
+class SlidingWindowRateLimiter:
+    """Thread-safe in-memory sliding-window rate limiter keyed by scope and client/tenant."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+
+    def check(self, key: str, max_requests: int, window_seconds: int = 60) -> None:
+        """Raise HTTP 429 if requests in the sliding window exceed max_requests."""
+        if max_requests <= 0:
+            return
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            bucket = self._hits[key]
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= max_requests:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Rate limit exceeded. Retry shortly.",
+                    headers={"Retry-After": str(window_seconds)},
+                )
+            bucket.append(now)
+
+    def reset(self) -> None:
+        """Clear all rate-limit counters (for isolated test suites)."""
+        with self._lock:
+            self._hits.clear()
+
+
+rate_limiter = SlidingWindowRateLimiter()
+
+
+def rate_limit(scope: str, env_var: str, default_per_minute: int) -> Callable[[Request], None]:
+    """Build a FastAPI dependency enforcing per-IP sliding-window rate limits."""
+
+    def _dependency(request: Request) -> None:
+        if os.getenv("RATE_LIMIT_DISABLED", "").strip().lower() == "true":
+            return
+        raw_limit = os.getenv(env_var, "").strip()
+        try:
+            limit = int(raw_limit) if raw_limit else default_per_minute
+        except ValueError:
+            limit = default_per_minute
+        client_host = request.client.host if request.client else "unknown"
+        rate_limiter.check(f"{scope}:{client_host}", max_requests=limit, window_seconds=60)
+
+    return _dependency
 
 
 class OperatorContext(BaseModel):
@@ -31,8 +95,16 @@ class OperatorContext(BaseModel):
     auth_scheme: Literal["jwt", "api_key", "dev_headers"] = "dev_headers"
 
 
+def is_production_env() -> bool:
+    """Return True when deployment environment indicates staging or production."""
+    env = (os.getenv("APP_ENV") or os.getenv("ENVIRONMENT") or "").strip().lower()
+    return env in ("prod", "production", "staging")
+
+
 def get_auth_mode() -> Literal["jwt", "dev_headers"]:
-    """Resolve auth mode from environment ('jwt' enforces strict Bearer/API-key auth)."""
+    """Resolve auth mode; fail closed to 'jwt' in staging/production environments."""
+    if is_production_env():
+        return "jwt"
     mode = os.getenv("AUTH_MODE", "dev_headers").strip().lower()
     return "jwt" if mode == "jwt" else "dev_headers"
 
@@ -42,8 +114,15 @@ def hash_api_key(raw_key: str) -> str:
     return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
 
 
+def _is_weak_secret(secret: str) -> bool:
+    """Detect short or default placeholder JWT secrets."""
+    lowered = secret.lower()
+    return len(secret) < 32 or any(marker in lowered for marker in _PLACEHOLDER_SECRET_MARKERS)
+
+
 def _resolve_jwt_key(for_signing: bool = False) -> str:
     """Resolve JWT signing/verification secret or public key from environment."""
+    strict = get_auth_mode() == "jwt"
     if not for_signing:
         public_key = os.getenv("JWT_PUBLIC_KEY", "").strip()
         if public_key:
@@ -51,9 +130,17 @@ def _resolve_jwt_key(for_signing: bool = False) -> str:
 
     secret = os.getenv("JWT_SECRET", "").strip()
     if secret:
+        if strict and _is_weak_secret(secret):
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    "Server misconfiguration: JWT_SECRET must be >= 32 random chars "
+                    "and not a default placeholder when AUTH_MODE=jwt"
+                ),
+            )
         return secret
 
-    if get_auth_mode() == "jwt":
+    if strict:
         raise HTTPException(
             status_code=500,
             detail=(
@@ -61,7 +148,7 @@ def _resolve_jwt_key(for_signing: bool = False) -> str:
                 "when AUTH_MODE=jwt"
             ),
         )
-    return _DEV_FALLBACK_SECRET
+    return _EPHEMERAL_DEV_SECRET
 
 
 def create_access_token(
@@ -71,12 +158,13 @@ def create_access_token(
     expires_minutes: int = 60,
     secret: str | None = None,
 ) -> str:
-    """Mint a signed HS256 JWT carrying tenant_id, role, and sub claims."""
+    """Mint a signed HS256 JWT carrying tenant_id, role, sub, and jti claims."""
     now = datetime.now(timezone.utc)
     payload: dict[str, Any] = {
         "sub": operator_id,
         "tenant_id": tenant_id,
         "role": role,
+        "jti": secrets.token_urlsafe(16),
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(minutes=expires_minutes)).timestamp()),
     }
@@ -94,7 +182,15 @@ def create_access_token(
 def decode_bearer_token(token: str) -> OperatorContext:
     """Cryptographically verify a Bearer JWT and extract tenant/role claims."""
     key = _resolve_jwt_key(for_signing=False)
-    algorithms = [os.getenv("JWT_ALGORITHM", "HS256").strip() or "HS256"]
+    alg = (os.getenv("JWT_ALGORITHM", "HS256").strip() or "HS256").upper()
+    if alg not in _ALLOWED_JWT_ALGORITHMS:
+        raise HTTPException(status_code=500, detail="Unsupported JWT_ALGORITHM configuration")
+    if os.getenv("JWT_PUBLIC_KEY", "").strip() and alg.startswith("HS"):
+        raise HTTPException(
+            status_code=500,
+            detail="Invalid JWT configuration: asymmetric JWT_PUBLIC_KEY cannot use HS* algorithm",
+        )
+    algorithms = [alg]
     issuer = os.getenv("JWT_ISSUER", "").strip() or None
     audience = os.getenv("JWT_AUDIENCE", "").strip() or None
 
@@ -105,7 +201,7 @@ def decode_bearer_token(token: str) -> OperatorContext:
             algorithms=algorithms,
             issuer=issuer,
             audience=audience,
-            options={"require": ["exp", "sub"]},
+            options={"require": ["exp", "sub", "iat"]},
         )
     except InvalidTokenError as exc:
         raise HTTPException(
@@ -149,6 +245,15 @@ def _resolve_api_key(raw_key: str, db: Session) -> OperatorContext:
     )
     if key_row is None:
         raise HTTPException(status_code=401, detail="Invalid or revoked X-API-Key")
+
+    if key_row.expires_at is not None:
+        exp_utc = (
+            key_row.expires_at.replace(tzinfo=timezone.utc)
+            if key_row.expires_at.tzinfo is None
+            else key_row.expires_at.astimezone(timezone.utc)
+        )
+        if exp_utc <= utc_now():
+            raise HTTPException(status_code=401, detail="Expired X-API-Key")
 
     role_norm = key_row.role.strip().lower()
     if role_norm not in VALID_ROLES:

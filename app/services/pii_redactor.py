@@ -1,12 +1,15 @@
 """Deterministic pre-LLM PII scrubbing for field operations notes."""
 
 import re
+from typing import Any
 
 from pydantic import BaseModel, Field
 
 EMAIL_PATTERN = re.compile(
     r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
 )
+AADHAAR_PATTERN = re.compile(r"\b\d{4}[\s-]\d{4}[\s-]\d{4}\b")
+PAN_PATTERN = re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b")
 
 # Matches international (+91-98..., +1 (415) 555-0199) and 10-digit mobile/landline formats
 # while avoiding 5-digit SKUs (SKU-90210) or currency amounts (Rs 55,000).
@@ -83,6 +86,17 @@ def redact_pii(text: str) -> RedactionResult:
         total_count += email_hits
         entity_types.append("EMAIL")
 
+    redacted, aadhaar_hits = AADHAAR_PATTERN.subn("[REDACTED_GOV_ID]", redacted)
+    if aadhaar_hits > 0:
+        total_count += aadhaar_hits
+        entity_types.append("GOV_ID")
+
+    redacted, pan_hits = PAN_PATTERN.subn("[REDACTED_GOV_ID]", redacted)
+    if pan_hits > 0:
+        total_count += pan_hits
+        if "GOV_ID" not in entity_types:
+            entity_types.append("GOV_ID")
+
     redacted, phone_hits = PHONE_PATTERN.subn("[REDACTED_PHONE]", redacted)
     if phone_hits > 0:
         total_count += phone_hits
@@ -113,3 +127,14 @@ def redact_pii(text: str) -> RedactionResult:
         redaction_count=total_count,
         entity_types_found=entity_types,
     )
+
+
+def redact_json_values(value: Any) -> Any:
+    """Recursively scrub PII inside arbitrary JSON dictionaries and lists."""
+    if isinstance(value, str):
+        return redact_pii(value).redacted_text
+    if isinstance(value, list):
+        return [redact_json_values(item) for item in value]
+    if isinstance(value, dict):
+        return {k: redact_json_values(v) for k, v in value.items()}
+    return value

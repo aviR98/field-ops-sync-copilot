@@ -1,4 +1,4 @@
-.PHONY: run lint test seed demo-seed eval migrate ui-test check
+.PHONY: run lint test seed demo-seed eval migrate ui-test security check
 
 run:
 	./venv/bin/uvicorn app.main:app --reload
@@ -23,5 +23,9 @@ migrate:
 
 ui-test:
 	cd frontend && npm test
+
+security:
+	./venv/bin/ruff check --select S .
+	./venv/bin/pytest tests/test_security_hardening.py -v
 
 check: lint test

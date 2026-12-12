@@ -276,7 +276,7 @@ def _generate_block(
 
 def generate_dataset(count: int, seed: int = 42) -> list[tuple[str, dict[str, Any]]]:
     """Generate a stratified dirty enterprise dataset of `count` events."""
-    rng = random.Random(seed)
+    rng = random.Random(seed)  # noqa: S311
     fake = Faker()
     Faker.seed(seed)
     base_time = datetime(2026, 12, 1, 8, 0, 0, tzinfo=timezone.utc)

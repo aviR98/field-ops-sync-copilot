@@ -1,9 +1,11 @@
 """Pydantic v2 API boundary schemas and ORM-to-schema serializers."""
 
+import json
+import re
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.models import (
     AuditLog,
@@ -15,6 +17,35 @@ from app.models import (
     TenantConfig,
 )
 from app.services.hybrid_search import HybridSearchHit
+from app.url_guard import validate_safe_webhook_url
+
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_MAX_PAYLOAD_DEPTH = 6
+_MAX_PAYLOAD_NODES = 200
+_MAX_PAYLOAD_BYTES = 32_768
+
+
+def _measure_json_complexity(obj: Any, depth: int = 0) -> int:
+    """Validate nesting depth and total node count for untrusted JSON payloads."""
+    if depth > _MAX_PAYLOAD_DEPTH:
+        raise ValueError(f"payload exceeds max nesting depth ({_MAX_PAYLOAD_DEPTH})")
+    if isinstance(obj, dict):
+        count = 1
+        for k, v in obj.items():
+            if len(str(k)) > 128:
+                raise ValueError("payload key exceeds 128 characters")
+            count += _measure_json_complexity(v, depth + 1)
+            if count > _MAX_PAYLOAD_NODES:
+                raise ValueError(f"payload exceeds max complexity ({_MAX_PAYLOAD_NODES} nodes)")
+        return count
+    if isinstance(obj, list):
+        count = 1
+        for item in obj:
+            count += _measure_json_complexity(item, depth + 1)
+            if count > _MAX_PAYLOAD_NODES:
+                raise ValueError(f"payload exceeds max complexity ({_MAX_PAYLOAD_NODES} nodes)")
+        return count
+    return 1
 
 
 class HealthResponse(BaseModel):
@@ -31,26 +62,49 @@ class AuditEvent(BaseModel):
     idempotency_key: str = Field(
         ...,
         min_length=1,
+        max_length=128,
         description="Client-generated unique key used to deduplicate offline retries.",
     )
     device_id: str = Field(
         ...,
         min_length=1,
+        max_length=128,
         description="Identifier of the mobile device originating the audit event.",
     )
     site_code: str = Field(
         ...,
         min_length=1,
+        max_length=64,
         description="Target facility or job-site identifier.",
     )
     raw_notes: str = Field(
         default="",
+        max_length=16_000,
         description="Unstructured technician notes captured during inspection.",
     )
     payload: dict[str, Any] = Field(
         default_factory=dict,
         description="Arbitrary structured telemetry or form fields from the client.",
     )
+
+    @field_validator("idempotency_key", "device_id", "site_code")
+    @classmethod
+    def _reject_control_chars_and_blank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Field cannot be blank")
+        if _CONTROL_CHAR_RE.search(cleaned):
+            raise ValueError("Field contains disallowed control characters")
+        return cleaned
+
+    @field_validator("payload")
+    @classmethod
+    def _bound_payload_complexity(cls, value: dict[str, Any]) -> dict[str, Any]:
+        _measure_json_complexity(value)
+        encoded = json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        if len(encoded) > _MAX_PAYLOAD_BYTES:
+            raise ValueError(f"payload exceeds max serialized size ({_MAX_PAYLOAD_BYTES} bytes)")
+        return value
 
 
 class ProcessedEventRecord(BaseModel):
@@ -252,7 +306,7 @@ class TokenResponse(BaseModel):
     """Bearer access token response."""
 
     access_token: str
-    token_type: Literal["bearer"] = "bearer"
+    token_type: Literal["bearer"] = "bearer"  # noqa: S105
 
 
 class DemoLoginRequest(BaseModel):
@@ -276,8 +330,8 @@ class DemoLoginResponse(BaseModel):
     """JWT login response returned by /auth/demo-login."""
 
     access_token: str
-    token_type: Literal["bearer"] = "bearer"
-    expires_in: int = 86400
+    token_type: Literal["bearer"] = "bearer"  # noqa: S105
+    expires_in: int = 3600
     user: DemoLoginUser
 
 
@@ -302,12 +356,20 @@ class TenantConfigUpdate(BaseModel):
     llm_provider: Literal["heuristic", "openai", "ollama"] = "heuristic"
     erp_webhook_url: str | None = Field(default=None, max_length=512)
 
+    @field_validator("erp_webhook_url")
+    @classmethod
+    def _validate_webhook_url(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        return validate_safe_webhook_url(value)
+
 
 class TenantApiKeyCreateRequest(BaseModel):
     """Payload to mint a scoped machine-to-machine API key."""
 
     label: str = Field(..., min_length=1, max_length=128)
     role: Literal["field_tech", "ops_manager", "admin"] = "field_tech"
+    expires_in_days: int | None = Field(default=90, ge=1, le=365)
 
 
 class TenantApiKeyRecord(BaseModel):
@@ -319,6 +381,7 @@ class TenantApiKeyRecord(BaseModel):
     label: str
     role: Literal["field_tech", "ops_manager", "admin"]
     is_active: bool
+    expires_at: str | None = None
     created_at: str
 
 
@@ -453,6 +516,7 @@ def serialize_api_key(row: TenantApiKey) -> TenantApiKeyRecord:
         label=row.label,
         role=role_val,
         is_active=row.is_active,
+        expires_at=to_utc_iso(row.expires_at) if row.expires_at is not None else None,
         created_at=to_utc_iso(row.created_at),
     )
 

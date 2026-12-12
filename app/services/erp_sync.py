@@ -1,6 +1,10 @@
 """Transactional outbox and circuit-breaker dispatcher for legacy ERP sync."""
 
+import hashlib
+import hmac
+import json
 import os
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
@@ -12,8 +16,23 @@ from sqlalchemy.orm import Session
 
 from app.logging_config import logger
 from app.models import ErpSyncJob, ExtractedInsight, ProcessedEvent, TenantConfig, utc_now
+from app.url_guard import validate_safe_webhook_url
 
 CircuitState = Literal["closed", "open", "half_open"]
+_CSV_FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "@", "\t", "\r")
+
+
+def _neutralize_formula_str(value: Any) -> Any:
+    """Prevent CSV/spreadsheet formula injection in strings exported to downstream ERPs."""
+    if isinstance(value, str):
+        if value.startswith(_CSV_FORMULA_PREFIXES):
+            return f"'{value}"
+        return value
+    if isinstance(value, list):
+        return [_neutralize_formula_str(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _neutralize_formula_str(v) for k, v in value.items()}
+    return value
 
 
 class CircuitBreaker:
@@ -56,7 +75,58 @@ class CircuitBreaker:
         self.opened_at = None
 
 
-erp_circuit_breaker = CircuitBreaker()
+class TenantCircuitBreakerManager:
+    """Thread-safe registry providing isolated CircuitBreaker state per tenant."""
+
+    def __init__(self, failure_threshold: int = 3, recovery_timeout_seconds: float = 30.0) -> None:
+        self.failure_threshold = failure_threshold
+        self.recovery_timeout_seconds = recovery_timeout_seconds
+        self._lock = threading.Lock()
+        self._breakers: dict[str, CircuitBreaker] = {}
+
+    def for_tenant(self, tenant_id: str) -> CircuitBreaker:
+        """Return or initialize the CircuitBreaker dedicated to tenant_id."""
+        with self._lock:
+            breaker = self._breakers.get(tenant_id)
+            if breaker is None:
+                breaker = CircuitBreaker(
+                    failure_threshold=self.failure_threshold,
+                    recovery_timeout_seconds=self.recovery_timeout_seconds,
+                )
+                self._breakers[tenant_id] = breaker
+            return breaker
+
+    @property
+    def state(self) -> CircuitState:
+        """Return default_tenant circuit state for backward-compatible callers."""
+        return self.for_tenant("default_tenant").state
+
+    @property
+    def consecutive_failures(self) -> int:
+        """Return default_tenant failure count for backward-compatible callers."""
+        return self.for_tenant("default_tenant").consecutive_failures
+
+    def allow_request(self) -> bool:
+        """Check default_tenant breaker state."""
+        return self.for_tenant("default_tenant").allow_request()
+
+    def record_success(self) -> None:
+        """Record success on default_tenant breaker."""
+        self.for_tenant("default_tenant").record_success()
+
+    def record_failure(self) -> None:
+        """Record failure on default_tenant breaker."""
+        self.for_tenant("default_tenant").record_failure()
+
+    def reset(self) -> None:
+        """Reset all tenant circuit breakers (for tests and manual recovery)."""
+        with self._lock:
+            for breaker in self._breakers.values():
+                breaker.reset()
+            self._breakers.clear()
+
+
+erp_circuit_breaker = TenantCircuitBreakerManager()
 
 
 class ErpDispatchSummary(BaseModel):
@@ -79,14 +149,14 @@ def build_erp_work_order_payload(
     return {
         "erp_idempotency_key": event.idempotency_key,
         "tenant_id": insight.tenant_id,
-        "site_code": event.site_code,
-        "device_id": event.device_id,
+        "site_code": _neutralize_formula_str(event.site_code),
+        "device_id": _neutralize_formula_str(event.device_id),
         "incident_category": data.get("incident_category"),
         "urgency": data.get("urgency"),
-        "sku_codes": data.get("sku_codes", []),
+        "sku_codes": _neutralize_formula_str(data.get("sku_codes", [])),
         "estimated_financial_impact_inr": data.get("estimated_financial_impact_inr"),
-        "recommended_action": data.get("recommended_action"),
-        "redacted_notes": insight.redacted_notes,
+        "recommended_action": _neutralize_formula_str(data.get("recommended_action")),
+        "redacted_notes": _neutralize_formula_str(insight.redacted_notes),
         "confidence_score": insight.confidence_score,
         "review_status": insight.review_status,
     }
@@ -108,7 +178,7 @@ def enqueue_erp_sync(
         insight_id=insight.id,
         event_id=event.id,
         target_system=target_system,
-        idempotency_key=f"erp-{event.idempotency_key}",
+        idempotency_key=f"erp-{event.tenant_id}-{event.idempotency_key}",
         erp_payload=build_erp_work_order_payload(event, insight),
         status="pending",
         attempt_count=0,
@@ -120,13 +190,29 @@ def enqueue_erp_sync(
 
 
 def _deliver_to_erp(job: ErpSyncJob, tenant_webhook_url: str | None = None) -> str:
-    """Deliver payload to tenant/global ERP webhook URL or deterministic local mock adapter."""
-    webhook_url = (tenant_webhook_url or os.getenv("ERP_WEBHOOK_URL", "")).strip()
-    if webhook_url:
+    """Deliver payload to SSRF-validated ERP webhook URL or local mock adapter."""
+    raw_url = (tenant_webhook_url or os.getenv("ERP_WEBHOOK_URL", "")).strip()
+    if raw_url:
+        safe_url = validate_safe_webhook_url(raw_url)
+        body_bytes = json.dumps(
+            job.erp_payload,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Idempotency-Key": job.idempotency_key,
+        }
+        signing_secret = os.getenv("ERP_WEBHOOK_SIGNING_SECRET", "").strip()
+        if signing_secret:
+            sig = hmac.new(signing_secret.encode("utf-8"), body_bytes, hashlib.sha256).hexdigest()
+            headers["X-Webhook-Signature"] = f"sha256={sig}"
+
         response = httpx.post(
-            webhook_url,
-            json=job.erp_payload,
-            headers={"Idempotency-Key": job.idempotency_key},
+            safe_url,
+            content=body_bytes,
+            headers=headers,
+            follow_redirects=False,
             timeout=10.0,
         )
         response.raise_for_status()
@@ -171,6 +257,7 @@ def dispatch_pending_erp_syncs(
 
     tenant_cfg = db.get(TenantConfig, tenant_id)
     tenant_webhook_url = tenant_cfg.erp_webhook_url if tenant_cfg is not None else None
+    breaker = erp_circuit_breaker.for_tenant(tenant_id)
 
     for job in jobs:
         if (
@@ -180,7 +267,7 @@ def dispatch_pending_erp_syncs(
         ):
             continue
 
-        if not erp_circuit_breaker.allow_request():
+        if not breaker.allow_request():
             skipped += 1
             continue
 
@@ -193,10 +280,10 @@ def dispatch_pending_erp_syncs(
             job.last_error = None
             job.next_retry_at = None
             job.synced_at = utc_now()
-            erp_circuit_breaker.record_success()
+            breaker.record_success()
             synced += 1
         except Exception as exc:
-            erp_circuit_breaker.record_failure()
+            breaker.record_failure()
             job.last_error = str(exc)
             if job.attempt_count >= job.max_attempts:
                 job.status = "failed"
@@ -219,7 +306,7 @@ def dispatch_pending_erp_syncs(
                 "retried": retried,
                 "failed": failed,
                 "skipped_circuit_open": skipped,
-                "circuit_state": erp_circuit_breaker.state,
+                "circuit_state": breaker.state,
             }
         },
     )
@@ -229,5 +316,5 @@ def dispatch_pending_erp_syncs(
         retried=retried,
         failed=failed,
         skipped_circuit_open=skipped,
-        circuit_state=erp_circuit_breaker.state,
+        circuit_state=breaker.state,
     )

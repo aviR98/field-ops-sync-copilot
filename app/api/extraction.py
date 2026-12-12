@@ -9,22 +9,33 @@ from sqlalchemy.orm import Session
 from app.api.tenants import get_or_default_tenant_config
 from app.db import get_db
 from app.logging_config import logger
-from app.models import ExtractedInsight, ProcessedEvent, utc_now
+from app.models import ExtractedInsight, ProcessedEvent, TenantConfig, utc_now
 from app.schemas import (
     ExtractedInsightRecord,
     ReviewDecisionRequest,
     ReviewQueueResponse,
     serialize_insight,
 )
-from app.security import OperatorContext, get_operator_context, record_audit_log, require_roles
+from app.security import (
+    OperatorContext,
+    get_operator_context,
+    rate_limit,
+    record_audit_log,
+    require_roles,
+)
 from app.services.erp_sync import enqueue_erp_sync
 from app.services.extractor import extract_work_order
 from app.services.pii_redactor import redact_pii
 
 router = APIRouter(tags=["extraction"])
+_extract_rate_limit = Depends(rate_limit("extract", "RATE_LIMIT_EXTRACT_PER_MIN", 120))
 
 
-@router.post("/events/{event_id}/extract", response_model=ExtractedInsightRecord)
+@router.post(
+    "/events/{event_id}/extract",
+    response_model=ExtractedInsightRecord,
+    dependencies=[_extract_rate_limit],
+)
 def extract_event_insight(
     event_id: int,
     force: bool = Query(default=False, description="Re-run extraction if insight already exists."),
@@ -32,6 +43,12 @@ def extract_event_insight(
     db: Session = Depends(get_db),
 ) -> ExtractedInsightRecord:
     """Run pre-LLM PII scrubbing and grounded structured extraction for a tenant's event."""
+    if force and context.role not in ("ops_manager", "admin"):
+        raise HTTPException(
+            status_code=403,
+            detail="Only ops_manager or admin can force re-extraction",
+        )
+
     event = db.scalar(
         select(ProcessedEvent).where(
             ProcessedEvent.id == event_id,
@@ -50,14 +67,15 @@ def extract_event_insight(
     if existing is not None and not force:
         return serialize_insight(existing)
 
-    tenant_cfg = get_or_default_tenant_config(db, context.tenant_id)
+    persisted_cfg = db.get(TenantConfig, context.tenant_id)
+    tenant_cfg = persisted_cfg or get_or_default_tenant_config(db, context.tenant_id)
     redaction = redact_pii(event.raw_notes)
     work_order = extract_work_order(
         redaction.redacted_text,
         payload=event.payload,
         confidence_threshold=tenant_cfg.auto_approve_confidence,
         financial_threshold_inr=tenant_cfg.financial_escalation_threshold_inr,
-        llm_provider=None if tenant_cfg.llm_provider == "heuristic" else tenant_cfg.llm_provider,
+        llm_provider=persisted_cfg.llm_provider if persisted_cfg is not None else None,
     )
     review_status = "needs_review" if work_order.requires_human_review else "auto_approved"
 
@@ -179,9 +197,6 @@ def submit_review_decision(
     )
     db.commit()
     db.refresh(insight)
-    if insight.review_status == "auto_approved":
-        enqueue_erp_sync(db, event=event, insight=insight)
-        db.commit()
 
     logger.info(
         "HITL review decision recorded",

@@ -10,7 +10,7 @@ from sqlalchemy.pool import StaticPool
 
 load_dotenv()
 
-DEFAULT_DATABASE_URL = "postgresql+psycopg://fde_user:fde_pass@localhost:5432/field_ops"
+DEFAULT_DATABASE_URL = "sqlite:///./field_ops.db"
 
 
 class Base(DeclarativeBase):
@@ -19,7 +19,13 @@ class Base(DeclarativeBase):
 
 def get_database_url() -> str:
     """Resolve the database connection string from environment configuration."""
-    return os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL)
+    configured = os.getenv("DATABASE_URL", "").strip()
+    if configured:
+        return configured
+    env = (os.getenv("APP_ENV") or os.getenv("ENVIRONMENT") or "").strip().lower()
+    if env in ("prod", "production", "staging"):
+        raise RuntimeError("DATABASE_URL must be explicitly set in staging/production")
+    return DEFAULT_DATABASE_URL
 
 
 def create_sqlalchemy_engine(database_url: str | None = None) -> Engine:
@@ -50,28 +56,47 @@ def init_db(bind_engine: Engine | None = None) -> None:
 
     # Ensure pre-existing local SQLite/Postgres databases gain additive columns safely.
     inspector = inspect(target_engine)
-    for table_name in ("processed_events", "quarantined_events"):
+    tenant_alter_ddl = {
+        "processed_events": (
+            "ALTER TABLE processed_events "
+            "ADD COLUMN tenant_id VARCHAR(64) NOT NULL DEFAULT 'default_tenant'"
+        ),
+        "quarantined_events": (
+            "ALTER TABLE quarantined_events "
+            "ADD COLUMN tenant_id VARCHAR(64) NOT NULL DEFAULT 'default_tenant'"
+        ),
+    }
+    for table_name, ddl_sql in tenant_alter_ddl.items():
         if inspector.has_table(table_name):
             cols = {col["name"] for col in inspector.get_columns(table_name)}
             if "tenant_id" not in cols:
                 with target_engine.begin() as conn:
-                    conn.execute(
-                        text(
-                            f"ALTER TABLE {table_name} "
-                            "ADD COLUMN tenant_id VARCHAR(64) NOT NULL DEFAULT 'default_tenant'"
-                        )
-                    )
+                    conn.execute(text(ddl_sql))
     if inspector.has_table("processed_events"):
         p_cols = {col["name"] for col in inspector.get_columns("processed_events")}
         if "embedding" not in p_cols:
-            col_type = "VECTOR(128)" if target_engine.dialect.name == "postgresql" else "JSON"
+            emb_sql = (
+                "ALTER TABLE processed_events ADD COLUMN embedding VECTOR(128)"
+                if target_engine.dialect.name == "postgresql"
+                else "ALTER TABLE processed_events ADD COLUMN embedding JSON"
+            )
             with target_engine.begin() as conn:
-                conn.execute(text(f"ALTER TABLE processed_events ADD COLUMN embedding {col_type}"))
+                conn.execute(text(emb_sql))
         if "payload_hash" not in p_cols:
             with target_engine.begin() as conn:
                 conn.execute(
                     text("ALTER TABLE processed_events ADD COLUMN payload_hash VARCHAR(64)")
                 )
+    if inspector.has_table("tenant_api_keys"):
+        k_cols = {col["name"] for col in inspector.get_columns("tenant_api_keys")}
+        if "expires_at" not in k_cols:
+            exp_sql = (
+                "ALTER TABLE tenant_api_keys ADD COLUMN expires_at TIMESTAMPTZ"
+                if target_engine.dialect.name == "postgresql"
+                else "ALTER TABLE tenant_api_keys ADD COLUMN expires_at DATETIME"
+            )
+            with target_engine.begin() as conn:
+                conn.execute(text(exp_sql))
 
 
 def get_db() -> Generator[Session, None, None]:

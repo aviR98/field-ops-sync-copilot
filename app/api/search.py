@@ -5,13 +5,18 @@ from sqlalchemy.orm import Session
 
 from app.db import get_db
 from app.schemas import HybridSearchResponse
-from app.security import OperatorContext, get_operator_context
+from app.security import OperatorContext, get_operator_context, rate_limit
 from app.services.hybrid_search import hybrid_search
 
 router = APIRouter(tags=["search"])
+_search_rate_limit = Depends(rate_limit("search", "RATE_LIMIT_SEARCH_PER_MIN", 120))
 
 
-@router.get("/search", response_model=HybridSearchResponse)
+@router.get(
+    "/search",
+    response_model=HybridSearchResponse,
+    dependencies=[_search_rate_limit],
+)
 def search_events(
     q: str = Query(..., min_length=1, description="Search query (SKUs, site codes, or concepts)."),
     site_code: str | None = Query(default=None, description="Optional site_code filter."),

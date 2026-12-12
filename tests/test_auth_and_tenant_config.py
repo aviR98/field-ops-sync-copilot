@@ -78,12 +78,14 @@ def test_demo_login_jwt_and_passcode_guard(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """POST /auth/demo-login issues valid HS256 JWT usable under AUTH_MODE=jwt."""
+    """POST /auth/demo-login requires explicit opt-in + DEMO_PASSCODE in AUTH_MODE=jwt."""
     monkeypatch.delenv("DEMO_PASSCODE", raising=False)
+    monkeypatch.delenv("ENABLE_DEMO_LOGIN", raising=False)
     monkeypatch.setenv("AUTH_MODE", "jwt")
     monkeypatch.setenv("JWT_SECRET", "test-hs256-signing-secret-with-32-bytes!!")
 
-    login_res = client.post(
+    # Disabled by default in strict JWT mode -> 403
+    disabled_res = client.post(
         "/auth/demo-login",
         json={
             "email": "manager@blr-ops.in",
@@ -91,10 +93,41 @@ def test_demo_login_jwt_and_passcode_guard(
             "role": "ops_manager",
         },
     )
+    assert disabled_res.status_code == 403
+
+    # Still blocked without DEMO_PASSCODE even if ENABLE_DEMO_LOGIN=true -> 403
+    monkeypatch.setenv("ENABLE_DEMO_LOGIN", "true")
+    no_passcode_res = client.post(
+        "/auth/demo-login",
+        json={
+            "email": "manager@blr-ops.in",
+            "tenant_id": "tenant_alpha",
+            "role": "ops_manager",
+        },
+    )
+    assert no_passcode_res.status_code == 403
+
+    # Enabled + configured DEMO_PASSCODE -> rejects wrong passcode (401) and accepts valid one
+    monkeypatch.setenv("DEMO_PASSCODE", "secret-demo-99")
+    bad_pw = client.post(
+        "/auth/demo-login",
+        json={"email": "a@b.com", "tenant_id": "default_tenant", "role": "admin"},
+    )
+    assert bad_pw.status_code == 401
+
+    login_res = client.post(
+        "/auth/demo-login",
+        json={
+            "email": "manager@blr-ops.in",
+            "tenant_id": "tenant_alpha",
+            "role": "ops_manager",
+            "demo_passcode": "secret-demo-99",
+        },
+    )
     assert login_res.status_code == 200
     body = login_res.json()
     assert body["token_type"] == "bearer"
-    assert body["expires_in"] == 86400
+    assert body["expires_in"] == 3600
     assert body["user"]["tenant_id"] == "tenant_alpha"
     assert body["user"]["role"] == "ops_manager"
 
@@ -116,14 +149,6 @@ def test_demo_login_jwt_and_passcode_guard(
     )
     assert ingest_res.status_code == 200
     assert ingest_res.json()["record"]["tenant_id"] == "tenant_alpha"
-
-    # Optional DEMO_PASSCODE gate
-    monkeypatch.setenv("DEMO_PASSCODE", "secret-demo-99")
-    bad_pw = client.post(
-        "/auth/demo-login",
-        json={"email": "a@b.com", "tenant_id": "default_tenant", "role": "admin"},
-    )
-    assert bad_pw.status_code == 401
 
     good_pw = client.post(
         "/auth/demo-login",
@@ -181,9 +206,16 @@ def test_api_key_lifecycle_rbac_and_revocation(
     assert ingest_res.json()["record"]["tenant_id"] == "acme"
 
     # Admin JWT revokes the API key -> X-API-Key returns 401
+    monkeypatch.setenv("ENABLE_DEMO_LOGIN", "true")
+    monkeypatch.setenv("DEMO_PASSCODE", "acme-demo-passcode")
     admin_jwt = client.post(
         "/auth/demo-login",
-        json={"email": "admin@acme.io", "tenant_id": "acme", "role": "admin"},
+        json={
+            "email": "admin@acme.io",
+            "tenant_id": "acme",
+            "role": "admin",
+            "demo_passcode": "acme-demo-passcode",
+        },
     ).json()["access_token"]
     revoke_res = client.delete(
         f"/tenant/api-keys/{key_id}",
