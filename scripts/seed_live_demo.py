@@ -36,7 +36,7 @@ def _post_with_resilience(
     client: httpx.Client,
     path: str,
     *,
-    json_body: dict[str, Any] | None,
+    json_body: dict[str, Any] | list[dict[str, Any]] | None,
     auth_params: dict[str, Any],
 ) -> httpx.Response | None:
     """POST with auto-auth on HTTP 401 and clean handling of HTTP 429 rate/quota limits."""
@@ -155,6 +155,12 @@ def parse_args() -> argparse.Namespace:
         help="Optional DEMO_PASSCODE when auto-authenticating via POST /auth/demo-login.",
     )
     parser.add_argument("--count", type=int, default=12, help="Number of events to send.")
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=1,
+        help="Events per HTTP request (1 = /ingest, 2..500 = fast /ingest/batch chunks).",
+    )
     parser.add_argument("--seed", type=int, default=42, help="Deterministic random seed.")
     parser.add_argument(
         "--extract",
@@ -182,6 +188,12 @@ def main() -> None:
 
     events = _build_demo_events(count=args.count, seed=args.seed)
     verbose = args.verbose or args.count <= 50
+    batch_size = max(1, min(args.batch_size, 500))
+    if args.batch_size > 500:
+        print("Notice: clamping --batch-size to server limit of 500 events/request.")
+    if batch_size > 1 and args.extract:
+        print("Notice: --extract is skipped when --batch-size > 1 (use UI/API per-event extract).")
+
     auth_params: dict[str, Any] = {
         "email": args.email,
         "tenant_id": args.tenant_id,
@@ -191,6 +203,7 @@ def main() -> None:
     summary: dict[str, int] = {
         "ingested": 0,
         "duplicate_ignored": 0,
+        "conflicts": 0,
         "quarantined": 0,
         "extracted": 0,
         "needs_review": 0,
@@ -201,66 +214,94 @@ def main() -> None:
         with httpx.Client(
             base_url=args.base_url.rstrip("/"),
             headers=headers,
-            timeout=15.0,
+            timeout=30.0 if batch_size > 1 else 15.0,
         ) as client:
             health = client.get("/health")
             health.raise_for_status()
             print(f"Connected to {args.base_url} ({health.json()['service']})")
 
-            for idx, (kind, event) in enumerate(events, start=1):
-                resp = _post_with_resilience(
-                    client,
-                    "/ingest",
-                    json_body=event,
-                    auth_params=auth_params,
-                )
-                if resp is None:
-                    break
-                body = resp.json()
-                status = body["status"]
-                summary[status] = summary.get(status, 0) + 1
-
-                if status == "ingested":
-                    event_id = body["record"]["id"]
-                    if verbose:
+            if batch_size > 1:
+                raw_events = [event for _, event in events]
+                sent = 0
+                for start in range(0, len(raw_events), batch_size):
+                    chunk = raw_events[start : start + batch_size]
+                    resp = _post_with_resilience(
+                        client,
+                        "/ingest/batch",
+                        json_body=chunk,
+                        auth_params=auth_params,
+                    )
+                    if resp is None:
+                        break
+                    batch_body = resp.json()
+                    summary["ingested"] += int(batch_body.get("ingested", 0))
+                    summary["duplicate_ignored"] += int(batch_body.get("duplicate_ignored", 0))
+                    summary["conflicts"] += int(batch_body.get("conflicts", 0))
+                    summary["quarantined"] += int(batch_body.get("quarantined", 0))
+                    sent += len(chunk)
+                    if verbose or sent == len(raw_events) or sent % (batch_size * 5) == 0:
                         print(
-                            f"[200 INGESTED] event=#{event_id} kind={kind} "
-                            f"site={body['record']['site_code']}"
+                            f"  Batch progress: {sent}/{len(raw_events)} "
+                            f"(ingested={summary['ingested']}, "
+                            f"duplicate_ignored={summary['duplicate_ignored']}, "
+                            f"quarantined={summary['quarantined']})",
+                            flush=True,
                         )
-                    if args.extract:
-                        ext = _post_with_resilience(
-                            client,
-                            f"/events/{event_id}/extract",
-                            json_body=None,
-                            auth_params=auth_params,
-                        )
-                        if ext is None:
-                            break
-                        ext_body = ext.json()
-                        review_status = ext_body["review_status"]
-                        summary["extracted"] += 1
-                        summary[review_status] = summary.get(review_status, 0) + 1
+            else:
+                for idx, (kind, event) in enumerate(events, start=1):
+                    resp = _post_with_resilience(
+                        client,
+                        "/ingest",
+                        json_body=event,
+                        auth_params=auth_params,
+                    )
+                    if resp is None:
+                        break
+                    body = resp.json()
+                    status = body["status"]
+                    summary[status] = summary.get(status, 0) + 1
+
+                    if status == "ingested":
+                        event_id = body["record"]["id"]
                         if verbose:
                             print(
-                                f"  -> [EXTRACTED] insight=#{ext_body['id']} "
-                                f"pii_scrubbed={ext_body['pii_redacted_count']} "
-                                f"review_status={review_status}"
+                                f"[200 INGESTED] event=#{event_id} kind={kind} "
+                                f"site={body['record']['site_code']}"
                             )
-                elif status == "duplicate_ignored" and verbose:
-                    print(f"[200 DUPLICATE_IGNORED] key={body['idempotency_key']}")
-                elif status == "quarantined" and verbose:
-                    print(
-                        f"[202 QUARANTINED] quarantine=#{body['quarantine_id']} "
-                        f"reason={body['error_reason']}"
-                    )
+                        if args.extract:
+                            ext = _post_with_resilience(
+                                client,
+                                f"/events/{event_id}/extract",
+                                json_body=None,
+                                auth_params=auth_params,
+                            )
+                            if ext is None:
+                                break
+                            ext_body = ext.json()
+                            review_status = ext_body["review_status"]
+                            summary["extracted"] += 1
+                            summary[review_status] = summary.get(review_status, 0) + 1
+                            if verbose:
+                                print(
+                                    f"  -> [EXTRACTED] insight=#{ext_body['id']} "
+                                    f"pii_scrubbed={ext_body['pii_redacted_count']} "
+                                    f"review_status={review_status}"
+                                )
+                    elif status == "duplicate_ignored" and verbose:
+                        print(f"[200 DUPLICATE_IGNORED] key={body['idempotency_key']}")
+                    elif status == "quarantined" and verbose:
+                        print(
+                            f"[202 QUARANTINED] quarantine=#{body['quarantine_id']} "
+                            f"reason={body['error_reason']}"
+                        )
 
-                if not verbose and idx % 250 == 0:
-                    print(
-                        f"  Progress: {idx}/{len(events)} sent "
-                        f"(ingested={summary['ingested']}, "
-                        f"quarantined={summary['quarantined']})",
-                        flush=True,
-                    )
+                    if not verbose and idx % 250 == 0:
+                        print(
+                            f"  Progress: {idx}/{len(events)} sent "
+                            f"(ingested={summary['ingested']}, "
+                            f"quarantined={summary['quarantined']})",
+                            flush=True,
+                        )
     except httpx.ConnectError:
         print(
             f"Cannot reach {args.base_url}. Start the backend first with: make run",
