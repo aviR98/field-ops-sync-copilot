@@ -33,6 +33,7 @@ import {
   fetchTenantConfig,
   ingestBatchFile,
   ingestRawEvent,
+  logoutSession,
   replayQuarantine,
   revokeTenantApiKey,
   runHybridSearch,
@@ -545,6 +546,13 @@ export default function App() {
   }
 
   function handleSignOut() {
+    if (session) {
+      void logoutSession({
+        tenantId: session.user.tenant_id,
+        role: session.user.role,
+        bearerToken: session.access_token,
+      });
+    }
     activeAbortRef.current?.abort();
     if (typeof window !== "undefined") {
       window.sessionStorage.removeItem(SESSION_STORAGE_KEY);

@@ -37,6 +37,10 @@ def test_alembic_upgrade_and_downgrade_lifecycle(tmp_path: Path) -> None:
             "erp_sync_outbox",
             "tenant_configs",
             "tenant_api_keys",
+            "revoked_tokens",
+            "operator_users",
+            "distributed_circuit_states",
+            "distributed_rate_limits",
             "alembic_version",
         }.issubset(tables)
         processed_cols = {col["name"] for col in inspector.get_columns("processed_events")}
@@ -56,5 +60,9 @@ def test_alembic_upgrade_and_downgrade_lifecycle(tmp_path: Path) -> None:
         assert "erp_sync_outbox" not in remaining
         assert "tenant_configs" not in remaining
         assert "tenant_api_keys" not in remaining
+        assert "revoked_tokens" not in remaining
+        assert "operator_users" not in remaining
+        assert "distributed_circuit_states" not in remaining
+        assert "distributed_rate_limits" not in remaining
     finally:
         engine_after.dispose()

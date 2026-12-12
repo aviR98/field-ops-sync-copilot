@@ -1,5 +1,5 @@
 import { FormEvent, useState } from "react";
-import { DemoSession, OperatorRole, demoLogin } from "./api.ts";
+import { DemoSession, OperatorRole, demoLogin, passwordLogin } from "./api.ts";
 
 interface LoginGateProps {
   onAuthenticated: (session: DemoSession) => void;
@@ -45,6 +45,7 @@ export default function LoginGate({ onAuthenticated }: LoginGateProps) {
   const [email, setEmail] = useState("ops.blr@fieldops.demo");
   const [tenantId, setTenantId] = useState("default_tenant");
   const [role, setRole] = useState<OperatorRole>("ops_manager");
+  const [password, setPassword] = useState("");
   const [passcode, setPasscode] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
@@ -71,6 +72,19 @@ export default function LoginGate({ onAuthenticated }: LoginGateProps) {
     e.preventDefault();
     if (!email.trim() || !tenantId.trim()) {
       setErrorText("Email and Tenant ID are required.");
+      return;
+    }
+    if (password.trim()) {
+      setErrorText(null);
+      setSubmitting(true);
+      try {
+        const session = await passwordLogin(email.trim(), password, tenantId.trim());
+        onAuthenticated(session);
+      } catch (err) {
+        setErrorText(err instanceof Error ? err.message : "Failed to sign in.");
+      } finally {
+        setSubmitting(false);
+      }
       return;
     }
     await signIn(email, tenantId, role, passcode);
@@ -162,11 +176,21 @@ export default function LoginGate({ onAuthenticated }: LoginGateProps) {
               </select>
             </label>
             <label className="field-group">
-              <span>Demo Passcode (optional)</span>
+              <span>Operator Password (production login)</span>
+              <input
+                type="password"
+                name="password"
+                placeholder="Leave blank for Demo Mode"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+              />
+            </label>
+            <label className="field-group">
+              <span>Demo Passcode (when required)</span>
               <input
                 type="password"
                 name="demo_passcode"
-                placeholder="Blank in open demo mode"
+                placeholder="Required in JWT demo mode"
                 value={passcode}
                 onChange={(e) => setPasscode(e.target.value)}
               />

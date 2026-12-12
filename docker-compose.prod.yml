@@ -51,8 +51,13 @@ services:
     environment:
       APP_ENV: production
       AUTH_MODE: jwt
+      DISTRIBUTED_STATE_BACKEND: ${DISTRIBUTED_STATE_BACKEND:-db}
+      REDIS_URL: ${REDIS_URL:-}
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-fde_user}:${POSTGRES_PASSWORD:?Set strong POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-field_ops}
       JWT_SECRET: ${JWT_SECRET:?Set 32+ char random JWT_SECRET in environment or .env}
+      OIDC_JWKS_URL: ${OIDC_JWKS_URL:-}
+      JWT_ISSUER: ${JWT_ISSUER:-}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-}
       ENABLE_DEMO_LOGIN: ${ENABLE_DEMO_LOGIN:-false}
       DEMO_PASSCODE: ${DEMO_PASSCODE:-}
       ERP_WEBHOOK_SIGNING_SECRET: ${ERP_WEBHOOK_SIGNING_SECRET:-}
@@ -60,7 +65,7 @@ services:
       LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
       OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2}
-      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost,http://127.0.0.1}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost,https://localhost}
     expose:
       - "8000"
 
@@ -78,8 +83,26 @@ services:
       - ALL
     depends_on:
       - api
+    expose:
+      - "8080"
+
+  tls_proxy:
+    image: caddy:2.8-alpine
+    container_name: field_ops_prod_tls
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      - frontend
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
     ports:
-      - "${APP_PORT:-80}:8080"
+      - "${APP_PORT:-80}:80"
+      - "${APP_TLS_PORT:-443}:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - field_ops_caddy_data:/data
+      - field_ops_caddy_config:/config
 
   ollama:
     image: ollama/ollama:latest
@@ -95,4 +118,6 @@ services:
 
 volumes:
   field_ops_prod_pgdata:
+  field_ops_caddy_data:
+  field_ops_caddy_config:
   field_ops_ollama_models:

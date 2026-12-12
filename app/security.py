@@ -1,6 +1,7 @@
 """Multi-tenant JWT, scoped API-key auth, RBAC enforcement, and immutable audit logging."""
 
 import hashlib
+import hmac
 import os
 import secrets
 import threading
@@ -12,13 +13,14 @@ from typing import Any, Literal
 
 import jwt
 from fastapi import Depends, Header, HTTPException, Request
-from jwt import InvalidTokenError
+from jwt import InvalidTokenError, PyJWKClient
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.db import get_db
-from app.models import AuditLog, TenantApiKey, utc_now
+from app.models import AuditLog, RevokedToken, TenantApiKey, utc_now
+from app.services.distributed_state import distributed_rate_limit_hit
 
 OperatorRole = Literal["field_tech", "ops_manager", "admin"]
 VALID_ROLES: tuple[OperatorRole, ...] = ("field_tech", "ops_manager", "admin")
@@ -67,12 +69,24 @@ class SlidingWindowRateLimiter:
 
 
 rate_limiter = SlidingWindowRateLimiter()
+_jwk_clients: dict[str, PyJWKClient] = {}
+_revoked_jti_cache: set[str] = set()
+_PBKDF2_ITERATIONS = 600_000
 
 
-def rate_limit(scope: str, env_var: str, default_per_minute: int) -> Callable[[Request], None]:
-    """Build a FastAPI dependency enforcing per-IP sliding-window rate limits."""
+def _get_jwk_client(jwks_url: str) -> PyJWKClient:
+    """Return a cached PyJWKClient instance for OIDC asymmetric key discovery."""
+    client = _jwk_clients.get(jwks_url)
+    if client is None:
+        client = PyJWKClient(jwks_url, cache_keys=True)
+        _jwk_clients[jwks_url] = client
+    return client
 
-    def _dependency(request: Request) -> None:
+
+def rate_limit(scope: str, env_var: str, default_per_minute: int) -> Callable[..., None]:
+    """Build a FastAPI dependency enforcing distributed or per-IP sliding-window rate limits."""
+
+    def _dependency(request: Request, db: Session = Depends(get_db)) -> None:
         if os.getenv("RATE_LIMIT_DISABLED", "").strip().lower() == "true":
             return
         raw_limit = os.getenv(env_var, "").strip()
@@ -81,7 +95,17 @@ def rate_limit(scope: str, env_var: str, default_per_minute: int) -> Callable[[R
         except ValueError:
             limit = default_per_minute
         client_host = request.client.host if request.client else "unknown"
-        rate_limiter.check(f"{scope}:{client_host}", max_requests=limit, window_seconds=60)
+        bucket_key = f"{scope}:{client_host}"
+        dist_count = distributed_rate_limit_hit(bucket_key, window_seconds=60, db=db)
+        if dist_count is not None:
+            if limit > 0 and dist_count > limit:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Rate limit exceeded. Retry shortly.",
+                    headers={"Retry-After": "60"},
+                )
+            return
+        rate_limiter.check(bucket_key, max_requests=limit, window_seconds=60)
 
     return _dependency
 
@@ -92,7 +116,9 @@ class OperatorContext(BaseModel):
     tenant_id: str = Field(..., min_length=1, max_length=64)
     role: OperatorRole
     operator_id: str = Field(..., min_length=1, max_length=128)
-    auth_scheme: Literal["jwt", "api_key", "dev_headers"] = "dev_headers"
+    auth_scheme: Literal["jwt", "api_key", "dev_headers", "oidc"] = "dev_headers"
+    jti: str | None = None
+    token_exp: int | None = None
 
 
 def is_production_env() -> bool:
@@ -112,6 +138,37 @@ def get_auth_mode() -> Literal["jwt", "dev_headers"]:
 def hash_api_key(raw_key: str) -> str:
     """Compute SHA-256 hex digest for storing and verifying scoped API keys."""
     return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+
+
+def hash_password(raw_password: str) -> str:
+    """Derive a salted PBKDF2-HMAC-SHA256 password hash string."""
+    salt = secrets.token_hex(16)
+    derived = hashlib.pbkdf2_hmac(
+        "sha256",
+        raw_password.encode("utf-8"),
+        salt.encode("ascii"),
+        _PBKDF2_ITERATIONS,
+    ).hex()
+    return f"pbkdf2_sha256${_PBKDF2_ITERATIONS}${salt}${derived}"
+
+
+def verify_password(raw_password: str, stored_hash: str) -> bool:
+    """Verify a plaintext password against a stored PBKDF2-HMAC-SHA256 hash."""
+    parts = stored_hash.split("$")
+    if len(parts) != 4 or parts[0] != "pbkdf2_sha256":
+        return False
+    try:
+        iterations = int(parts[1])
+    except ValueError:
+        return False
+    salt, expected_hex = parts[2], parts[3]
+    actual_hex = hashlib.pbkdf2_hmac(
+        "sha256",
+        raw_password.encode("utf-8"),
+        salt.encode("ascii"),
+        iterations,
+    ).hex()
+    return hmac.compare_digest(actual_hex, expected_hex)
 
 
 def _is_weak_secret(secret: str) -> bool:
@@ -179,40 +236,90 @@ def create_access_token(
     return jwt.encode(payload, signing_key, algorithm="HS256")
 
 
-def decode_bearer_token(token: str) -> OperatorContext:
-    """Cryptographically verify a Bearer JWT and extract tenant/role claims."""
-    key = _resolve_jwt_key(for_signing=False)
-    alg = (os.getenv("JWT_ALGORITHM", "HS256").strip() or "HS256").upper()
-    if alg not in _ALLOWED_JWT_ALGORITHMS:
-        raise HTTPException(status_code=500, detail="Unsupported JWT_ALGORITHM configuration")
-    if os.getenv("JWT_PUBLIC_KEY", "").strip() and alg.startswith("HS"):
-        raise HTTPException(
-            status_code=500,
-            detail="Invalid JWT configuration: asymmetric JWT_PUBLIC_KEY cannot use HS* algorithm",
-        )
-    algorithms = [alg]
+def decode_bearer_token(token: str, db: Session | None = None) -> OperatorContext:
+    """Cryptographically verify a Bearer JWT or OIDC token and check jti revocation."""
+    jwks_url = os.getenv("OIDC_JWKS_URL", "").strip()
     issuer = os.getenv("JWT_ISSUER", "").strip() or None
     audience = os.getenv("JWT_AUDIENCE", "").strip() or None
+    auth_scheme: Literal["jwt", "oidc"] = "jwt"
 
-    try:
-        claims = jwt.decode(
-            token,
-            key,
-            algorithms=algorithms,
-            issuer=issuer,
-            audience=audience,
-            options={"require": ["exp", "sub", "iat"]},
-        )
-    except InvalidTokenError as exc:
-        raise HTTPException(
-            status_code=401,
-            detail=f"Invalid or expired Bearer token: {exc}",
-            headers={"WWW-Authenticate": "Bearer"},
-        ) from exc
+    if jwks_url:
+        if not jwks_url.startswith("https://") and (
+            os.getenv("ALLOW_INSECURE_OIDC_URL", "").strip().lower() != "true"
+        ):
+            raise HTTPException(status_code=500, detail="OIDC_JWKS_URL must use https://")
+        try:
+            signing_key = _get_jwk_client(jwks_url).get_signing_key_from_jwt(token).key
+            alg = (os.getenv("OIDC_ALGORITHM", "RS256").strip() or "RS256").upper()
+            if alg not in ("RS256", "RS384", "RS512", "ES256", "ES384"):
+                raise HTTPException(status_code=500, detail="Unsupported OIDC_ALGORITHM")
+            claims = jwt.decode(
+                token,
+                signing_key,
+                algorithms=[alg],
+                issuer=issuer,
+                audience=audience,
+                options={"require": ["exp", "sub"]},
+            )
+            auth_scheme = "oidc"
+        except InvalidTokenError as exc:
+            raise HTTPException(
+                status_code=401,
+                detail=f"Invalid or expired OIDC token: {exc}",
+                headers={"WWW-Authenticate": "Bearer"},
+            ) from exc
+    else:
+        key = _resolve_jwt_key(for_signing=False)
+        alg = (os.getenv("JWT_ALGORITHM", "HS256").strip() or "HS256").upper()
+        if alg not in _ALLOWED_JWT_ALGORITHMS:
+            raise HTTPException(status_code=500, detail="Unsupported JWT_ALGORITHM configuration")
+        if os.getenv("JWT_PUBLIC_KEY", "").strip() and alg.startswith("HS"):
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    "Invalid JWT configuration: asymmetric JWT_PUBLIC_KEY "
+                    "cannot use HS* algorithm"
+                ),
+            )
+        try:
+            claims = jwt.decode(
+                token,
+                key,
+                algorithms=[alg],
+                issuer=issuer,
+                audience=audience,
+                options={"require": ["exp", "sub", "iat"]},
+            )
+        except InvalidTokenError as exc:
+            raise HTTPException(
+                status_code=401,
+                detail=f"Invalid or expired Bearer token: {exc}",
+                headers={"WWW-Authenticate": "Bearer"},
+            ) from exc
 
-    tenant = str(claims.get("tenant_id", "")).strip()
-    role_raw = str(claims.get("role", "")).strip().lower()
+    jti = str(claims.get("jti", "")).strip() or None
+    if jti is not None:
+        if jti in _revoked_jti_cache:
+            raise HTTPException(
+                status_code=401,
+                detail="Bearer token has been revoked",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        if db is not None and db.get(RevokedToken, jti) is not None:
+            _revoked_jti_cache.add(jti)
+            raise HTTPException(
+                status_code=401,
+                detail="Bearer token has been revoked",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    tenant_claim = os.getenv("OIDC_TENANT_CLAIM", "tenant_id").strip() or "tenant_id"
+    role_claim = os.getenv("OIDC_ROLE_CLAIM", "role").strip() or "role"
+    tenant = str(claims.get(tenant_claim, "")).strip()
+    role_raw = str(claims.get(role_claim, "")).strip().lower()
     operator_id = str(claims.get("sub", "")).strip()
+    exp_claim = claims.get("exp")
+    token_exp = int(exp_claim) if isinstance(exp_claim, (int, float)) else None
 
     if not tenant or not operator_id:
         raise HTTPException(
@@ -230,8 +337,44 @@ def decode_bearer_token(token: str) -> OperatorContext:
         tenant_id=tenant,
         role=role_raw,  # type: ignore[arg-type]
         operator_id=operator_id,
-        auth_scheme="jwt",
+        auth_scheme=auth_scheme,
+        jti=jti,
+        token_exp=token_exp,
     )
+
+
+def revoke_token_jti(
+    db: Session,
+    *,
+    jti: str,
+    tenant_id: str,
+    expires_at: datetime,
+    revoked_by: str,
+) -> None:
+    """Persist a revoked JWT jti in both DB and process cache."""
+    _revoked_jti_cache.add(jti)
+    if db.get(RevokedToken, jti) is None:
+        db.add(
+            RevokedToken(
+                jti=jti,
+                tenant_id=tenant_id,
+                expires_at=expires_at,
+                revoked_at=utc_now(),
+                revoked_by=revoked_by,
+            )
+        )
+
+
+def reset_security_caches() -> None:
+    """Clear in-memory rate-limit and revoked-jti caches (for tests)."""
+    rate_limiter.reset()
+    _revoked_jti_cache.clear()
+
+
+def _bind_postgres_tenant_rls(db: Session, tenant_id: str) -> None:
+    """Set transaction-local Postgres RLS GUC app.current_tenant when running on Postgres."""
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        db.execute(text("SELECT set_config('app.current_tenant', :tid, true)"), {"tid": tenant_id})
 
 
 def _resolve_api_key(raw_key: str, db: Session) -> OperatorContext:
@@ -284,10 +427,14 @@ def get_operator_context(
                 detail="Authorization header must use Bearer <token> format",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        return decode_bearer_token(token.strip())
+        ctx = decode_bearer_token(token.strip(), db=db)
+        _bind_postgres_tenant_rls(db, ctx.tenant_id)
+        return ctx
 
     if x_api_key is not None and x_api_key.strip():
-        return _resolve_api_key(x_api_key.strip(), db)
+        ctx = _resolve_api_key(x_api_key.strip(), db)
+        _bind_postgres_tenant_rls(db, ctx.tenant_id)
+        return ctx
 
     if get_auth_mode() == "jwt":
         raise HTTPException(
@@ -308,12 +455,14 @@ def get_operator_context(
         )
 
     operator = x_operator_id.strip() or "system-operator"
-    return OperatorContext(
+    ctx = OperatorContext(
         tenant_id=tenant,
         role=role_normalized,  # type: ignore[arg-type]
         operator_id=operator,
         auth_scheme="dev_headers",
     )
+    _bind_postgres_tenant_rls(db, ctx.tenant_id)
+    return ctx
 
 
 def require_roles(*allowed_roles: OperatorRole) -> Callable[[OperatorContext], OperatorContext]:

@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from app.logging_config import logger
 from app.models import ErpSyncJob, ExtractedInsight, ProcessedEvent, TenantConfig, utc_now
+from app.services.distributed_state import load_distributed_circuit, save_distributed_circuit
 from app.url_guard import validate_safe_webhook_url
 
 CircuitState = Literal["closed", "open", "half_open"]
@@ -258,6 +259,9 @@ def dispatch_pending_erp_syncs(
     tenant_cfg = db.get(TenantConfig, tenant_id)
     tenant_webhook_url = tenant_cfg.erp_webhook_url if tenant_cfg is not None else None
     breaker = erp_circuit_breaker.for_tenant(tenant_id)
+    shared_state = load_distributed_circuit(tenant_id, db=db)
+    if shared_state is not None:
+        breaker.consecutive_failures, breaker.opened_at = shared_state
 
     for job in jobs:
         if (
@@ -295,6 +299,12 @@ def dispatch_pending_erp_syncs(
                 job.next_retry_at = now + timedelta(seconds=backoff_secs)
                 retried += 1
 
+    save_distributed_circuit(
+        tenant_id,
+        breaker.consecutive_failures,
+        breaker.opened_at,
+        db=db,
+    )
     db.commit()
     logger.info(
         "ERP outbox dispatch completed",

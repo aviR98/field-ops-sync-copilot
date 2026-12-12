@@ -10,15 +10,16 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.db import Base, create_sqlalchemy_engine, get_db, init_db
 from app.main import app
-from app.security import create_access_token, rate_limiter
-from app.services.erp_sync import erp_circuit_breaker
+from app.security import create_access_token, reset_security_caches
+from app.services.erp_sync import TenantCircuitBreakerManager, erp_circuit_breaker
 from app.services.extractor import extract_work_order
+from app.services.pii_redactor import redact_pii
 
 
 @pytest.fixture()
 def sec_client(tmp_path: Path) -> Generator[TestClient, None, None]:
     """Provide an isolated SQLite DB TestClient with clean rate limiter and circuit breakers."""
-    rate_limiter.reset()
+    reset_security_caches()
     erp_circuit_breaker.reset()
     db_path = tmp_path / "test_security.db"
     test_engine = create_sqlalchemy_engine(f"sqlite:///{db_path}")
@@ -43,7 +44,7 @@ def sec_client(tmp_path: Path) -> Generator[TestClient, None, None]:
             yield client
     finally:
         app.dependency_overrides.pop(get_db, None)
-        rate_limiter.reset()
+        reset_security_caches()
         erp_circuit_breaker.reset()
         Base.metadata.drop_all(bind=test_engine)
         test_engine.dispose()
@@ -288,3 +289,142 @@ def test_rbac_pii_redaction_payload_and_dos_caps(
         sec_client.post("/auth/token", json={"tenant_id": "pii_co", "role": "field_tech"})
     throttled = sec_client.post("/auth/token", json={"tenant_id": "pii_co", "role": "field_tech"})
     assert throttled.status_code == 429
+
+
+def test_operator_user_login_logout_jti_revocation_and_oidc_jwks(
+    sec_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Password login mints JWTs, /auth/logout revokes jti, and OIDC JWKS enforces https://."""
+    monkeypatch.setenv("JWT_SECRET", "prod-enterprise-jwt-secret-key-32-bytes!!")
+
+    # 1. Admin creates an operator user inside tenant_ent
+    create_u = sec_client.post(
+        "/tenant/users",
+        headers={"X-Tenant-ID": "tenant_ent", "X-Operator-Role": "admin"},
+        json={
+            "email": "lead@ent-ops.in",
+            "password": "StrongPassword!2026",
+            "role": "ops_manager",
+        },
+    )
+    assert create_u.status_code == 200
+    assert "password_hash" not in create_u.json()
+
+    # 2. Switch to strict JWT mode -> wrong password rejected (401), valid password succeeds
+    monkeypatch.setenv("AUTH_MODE", "jwt")
+    bad_login = sec_client.post(
+        "/auth/login",
+        json={
+            "email": "lead@ent-ops.in",
+            "password": "WrongPassword!",
+            "tenant_id": "tenant_ent",
+        },
+    )
+    assert bad_login.status_code == 401
+
+    good_login = sec_client.post(
+        "/auth/login",
+        json={
+            "email": "lead@ent-ops.in",
+            "password": "StrongPassword!2026",
+            "tenant_id": "tenant_ent",
+        },
+    )
+    assert good_login.status_code == 200
+    token = good_login.json()["access_token"]
+    auth_hdr = {"Authorization": f"Bearer {token}"}
+    assert sec_client.get("/events", headers=auth_hdr).status_code == 200
+
+    # 3. Logout revokes jti immediately -> subsequent calls return 401
+    logout_res = sec_client.post("/auth/logout", headers=auth_hdr)
+    assert logout_res.status_code == 200
+    assert logout_res.json()["status"] == "revoked"
+    assert sec_client.get("/events", headers=auth_hdr).status_code == 401
+
+    # 4. Insecure http:// OIDC_JWKS_URL fails closed with 500
+    monkeypatch.setenv("OIDC_JWKS_URL", "http://idp.example.com/.well-known/jwks.json")
+    assert sec_client.get("/events", headers=auth_hdr).status_code == 500
+
+    # 5. Mocked HTTPS OIDC_JWKS_URL validates external IdP RS256 claims
+    monkeypatch.setenv("OIDC_JWKS_URL", "https://idp.example.com/.well-known/jwks.json")
+    monkeypatch.setenv("OIDC_ALGORITHM", "RS256")
+
+    class FakeSigningKey:
+        key = "fake-rsa-pub"
+
+    class FakeJWKClient:
+        def get_signing_key_from_jwt(self, _tok: str) -> FakeSigningKey:
+            return FakeSigningKey()
+
+    monkeypatch.setattr("app.security._get_jwk_client", lambda _url: FakeJWKClient())
+    monkeypatch.setattr(
+        "app.security.jwt.decode",
+        lambda *_a, **_kw: {
+            "sub": "sso-user@ent-ops.in",
+            "tenant_id": "tenant_ent",
+            "role": "admin",
+            "jti": "oidc-jti-001",
+            "exp": 9999999999,
+        },
+    )
+    oidc_resp = sec_client.get("/events", headers={"Authorization": "Bearer external.oidc.jwt"})
+    assert oidc_resp.status_code == 200
+
+
+def test_distributed_db_rate_limit_circuit_and_enhanced_pii_ner(
+    sec_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DB state backend shares rate limits and circuit state; PII NER catches cards/IPs/names."""
+    monkeypatch.setenv("DISTRIBUTED_STATE_BACKEND", "db")
+    monkeypatch.setenv("RATE_LIMIT_AUTH_PER_MIN", "2")
+
+    assert sec_client.post("/auth/token", json={"tenant_id": "db_co"}).status_code == 200
+    assert sec_client.post("/auth/token", json={"tenant_id": "db_co"}).status_code == 200
+    assert sec_client.post("/auth/token", json={"tenant_id": "db_co"}).status_code == 429
+
+    # Circuit breaker state persisted in DB survives fresh worker instance
+    ev = sec_client.post(
+        "/ingest",
+        headers={"X-Tenant-ID": "db_co", "X-Operator-Role": "ops_manager"},
+        json={
+            "idempotency_key": "db-cb-1",
+            "device_id": "zebra-01",
+            "site_code": "BLR-WH-01",
+            "raw_notes": "Routine check verified normal.",
+            "payload": {},
+        },
+    ).json()["record"]
+    sec_client.post(f"/events/{ev['id']}/extract", headers={"X-Tenant-ID": "db_co"})
+
+    monkeypatch.setenv("ERP_ADAPTER_MODE", "simulate_outage")
+    for _ in range(3):
+        sec_client.post(
+            "/erp-sync/dispatch",
+            params={"ignore_backoff": "true"},
+            headers={"X-Tenant-ID": "db_co"},
+        )
+    # Simulate fresh worker process with empty in-memory breaker cache
+    fresh_mgr = TenantCircuitBreakerManager()
+    assert fresh_mgr.for_tenant("db_co").state == "closed"
+    monkeypatch.setattr("app.services.erp_sync.erp_circuit_breaker", fresh_mgr)
+    disp = sec_client.post(
+        "/erp-sync/dispatch",
+        params={"ignore_backoff": "true"},
+        headers={"X-Tenant-ID": "db_co"},
+    )
+    assert disp.status_code == 200
+    assert disp.json()["circuit_state"] == "open"
+
+    # Enhanced PII redaction catches context names, IPs, Luhn cards, and tokens without hurting SKUs
+    sample = (
+        "Priya Nair called from 10.24.8.15 about SKU-90210; card 4111 1111 1111 1111 "
+        "and key fops_live_abcdef1234567890."
+    )
+    res = redact_pii(sample)
+    assert "Priya Nair" not in res.redacted_text
+    assert "10.24.8.15" not in res.redacted_text
+    assert "4111 1111 1111 1111" not in res.redacted_text
+    assert "fops_live_abcdef1234567890" not in res.redacted_text
+    assert "SKU-90210" in res.redacted_text

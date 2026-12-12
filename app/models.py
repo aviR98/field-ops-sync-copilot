@@ -263,3 +263,70 @@ class TenantApiKey(Base):
         nullable=False,
         default=utc_now,
     )
+
+
+class RevokedToken(Base):
+    """Server-side JWT jti revocation blocklist supporting immediate logout/revocation."""
+
+    __tablename__ = "revoked_tokens"
+
+    jti: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+    )
+    revoked_by: Mapped[str] = mapped_column(String(128), nullable=False)
+
+
+class OperatorUser(Base):
+    """Per-tenant operator account with PBKDF2-HMAC-SHA256 salted password hash."""
+
+    __tablename__ = "operator_users"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "email", name="uq_operator_users_tenant_email"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    email: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    password_hash: Mapped[str] = mapped_column(String(256), nullable=False)
+    role: Mapped[str] = mapped_column(String(32), nullable=False, default="ops_manager")
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+    )
+
+
+class DistributedCircuitState(Base):
+    """Shared circuit-breaker state per tenant for multi-worker ERP dispatch."""
+
+    __tablename__ = "distributed_circuit_states"
+
+    tenant_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    consecutive_failures: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    opened_at_epoch: Mapped[float | None] = mapped_column(Float, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+    )
+
+
+class DistributedRateLimitBucket(Base):
+    """Shared sliding-window counter fallback when Redis is not configured."""
+
+    __tablename__ = "distributed_rate_limits"
+
+    bucket_key: Mapped[str] = mapped_column(String(180), primary_key=True)
+    window_epoch: Mapped[int] = mapped_column(Integer, nullable=False)
+    hit_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+    )

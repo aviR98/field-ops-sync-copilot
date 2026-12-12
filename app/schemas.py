@@ -11,6 +11,7 @@ from app.models import (
     AuditLog,
     ErpSyncJob,
     ExtractedInsight,
+    OperatorUser,
     ProcessedEvent,
     QuarantinedEvent,
     TenantApiKey,
@@ -545,3 +546,59 @@ class BatchIngestSummary(BaseModel):
     duplicate_ignored: int
     conflicts: int
     quarantined: int
+
+
+class UserLoginRequest(BaseModel):
+    """Credentials for password-backed operator login via POST /auth/login."""
+
+    email: str = Field(..., min_length=3, max_length=255)
+    password: str = Field(..., min_length=1, max_length=256)
+    tenant_id: str = Field(default="default_tenant", min_length=1, max_length=64)
+
+
+class RevokeTokenRequest(BaseModel):
+    """Admin request to revoke an active JWT by its jti claim."""
+
+    jti: str = Field(..., min_length=4, max_length=64)
+    expires_at: datetime | None = None
+
+
+class LogoutResponse(BaseModel):
+    """Response returned after revoking the active JWT on logout/revocation."""
+
+    status: Literal["revoked"]
+    jti: str | None = None
+
+
+class OperatorUserCreateRequest(BaseModel):
+    """Admin payload to provision a tenant-scoped operator account."""
+
+    email: str = Field(..., min_length=3, max_length=255)
+    password: str = Field(..., min_length=10, max_length=256)
+    role: Literal["field_tech", "ops_manager", "admin"] = "ops_manager"
+
+
+class OperatorUserRecord(BaseModel):
+    """Public metadata for an OperatorUser (never exposes password_hash)."""
+
+    id: int
+    tenant_id: str
+    email: str
+    role: Literal["field_tech", "ops_manager", "admin"]
+    is_active: bool
+    created_at: str
+
+
+def serialize_operator_user(row: OperatorUser) -> OperatorUserRecord:
+    """Convert an OperatorUser ORM row to its Pydantic response schema."""
+    role_val: Literal["field_tech", "ops_manager", "admin"] = (
+        row.role if row.role in ("field_tech", "ops_manager", "admin") else "field_tech"  # type: ignore[assignment]
+    )
+    return OperatorUserRecord(
+        id=row.id,
+        tenant_id=row.tenant_id,
+        email=row.email,
+        role=role_val,
+        is_active=row.is_active,
+        created_at=to_utc_iso(row.created_at),
+    )

@@ -326,6 +326,32 @@ export async function demoLogin(
   return (await res.json()) as DemoSession;
 }
 
+export async function passwordLogin(
+  email: string,
+  password: string,
+  tenantId: string
+): Promise<DemoSession> {
+  const res = await fetch(`${API_BASE}/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password, tenant_id: tenantId }),
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(`HTTP ${res.status}: ${text}`);
+  }
+  return (await res.json()) as DemoSession;
+}
+
+export async function logoutSession(ctx: OperatorHeaders): Promise<void> {
+  if (!ctx.bearerToken?.trim()) return;
+  try {
+    await apiFetch<{ status: string }>("/auth/logout", ctx, { method: "POST" });
+  } catch {
+    // Ignore transport failures during local sign-out cleanup.
+  }
+}
+
 export function ingestBatchFile(ctx: OperatorHeaders, file: File): Promise<BatchIngestSummary> {
   const form = new FormData();
   form.append("file", file);

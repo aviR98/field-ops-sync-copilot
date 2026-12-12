@@ -1,23 +1,162 @@
-"""Authentication endpoints: gated demo workspace login and dev token issuer."""
+"""Authentication endpoints: password login, JWT logout/revocation, and gated demo login."""
 
 import hmac
 import os
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
+from app.db import get_db
 from app.logging_config import logger
+from app.models import OperatorUser, utc_now
 from app.schemas import (
     DemoLoginRequest,
     DemoLoginResponse,
     DemoLoginUser,
     DevTokenRequest,
+    LogoutResponse,
+    RevokeTokenRequest,
     TokenResponse,
+    UserLoginRequest,
 )
-from app.security import create_access_token, get_auth_mode, rate_limit
+from app.security import (
+    OperatorContext,
+    create_access_token,
+    get_auth_mode,
+    get_operator_context,
+    rate_limit,
+    record_audit_log,
+    require_roles,
+    revoke_token_jti,
+    verify_password,
+)
 
 router = APIRouter(prefix="/auth", tags=["security"])
 
 _auth_rate_limit = Depends(rate_limit("auth", "RATE_LIMIT_AUTH_PER_MIN", 20))
+
+
+@router.post(
+    "/login",
+    response_model=DemoLoginResponse,
+    dependencies=[_auth_rate_limit],
+)
+def password_login(
+    payload: UserLoginRequest,
+    db: Session = Depends(get_db),
+) -> DemoLoginResponse:
+    """Authenticate an OperatorUser with PBKDF2 password verification and mint a JWT."""
+    email = payload.email.strip().lower()
+    tenant_id = payload.tenant_id.strip()
+    user = db.scalar(
+        select(OperatorUser).where(
+            OperatorUser.tenant_id == tenant_id,
+            OperatorUser.email == email,
+        )
+    )
+    if (
+        user is None
+        or not user.is_active
+        or not verify_password(payload.password, user.password_hash)
+    ):
+        logger.warning(
+            "Failed operator password login attempt",
+            extra={"event_data": {"tenant_id": tenant_id, "email": email}},
+        )
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid operator credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    role_val = user.role if user.role in ("field_tech", "ops_manager", "admin") else "field_tech"
+    token = create_access_token(
+        tenant_id=user.tenant_id,
+        role=role_val,  # type: ignore[arg-type]
+        operator_id=user.email,
+        expires_minutes=60,
+    )
+    ctx = OperatorContext(
+        tenant_id=user.tenant_id,
+        role=role_val,  # type: ignore[arg-type]
+        operator_id=user.email,
+        auth_scheme="jwt",
+    )
+    record_audit_log(
+        db=db,
+        context=ctx,
+        action="user_login",
+        resource_type="operator_users",
+        resource_id=user.id,
+        details={"email": user.email},
+    )
+    db.commit()
+    return DemoLoginResponse(
+        access_token=token,
+        token_type="bearer",  # noqa: S106
+        expires_in=3600,
+        user=DemoLoginUser(email=user.email, tenant_id=user.tenant_id, role=role_val),  # type: ignore[arg-type]
+    )
+
+
+@router.post("/logout", response_model=LogoutResponse)
+def logout_session(
+    context: OperatorContext = Depends(get_operator_context),
+    db: Session = Depends(get_db),
+) -> LogoutResponse:
+    """Revoke the caller's current JWT jti immediately and append an RBAC audit log."""
+    if context.jti:
+        exp_dt = (
+            datetime.fromtimestamp(context.token_exp, tz=timezone.utc)
+            if context.token_exp
+            else utc_now() + timedelta(hours=1)
+        )
+        revoke_token_jti(
+            db,
+            jti=context.jti,
+            tenant_id=context.tenant_id,
+            expires_at=exp_dt,
+            revoked_by=context.operator_id,
+        )
+        record_audit_log(
+            db=db,
+            context=context,
+            action="user_logout",
+            resource_type="revoked_tokens",
+            resource_id=context.jti,
+            details={"operator_id": context.operator_id},
+        )
+        db.commit()
+    return LogoutResponse(status="revoked", jti=context.jti)
+
+
+@router.post("/revoke", response_model=LogoutResponse)
+def admin_revoke_token(
+    payload: RevokeTokenRequest,
+    context: OperatorContext = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+) -> LogoutResponse:
+    """Allow a tenant admin to revoke any JWT jti immediately."""
+    exp_dt = payload.expires_at or (utc_now() + timedelta(hours=24))
+    revoke_token_jti(
+        db,
+        jti=payload.jti.strip(),
+        tenant_id=context.tenant_id,
+        expires_at=exp_dt,
+        revoked_by=context.operator_id,
+    )
+    record_audit_log(
+        db=db,
+        context=context,
+        action="token_revoked",
+        resource_type="revoked_tokens",
+        resource_id=payload.jti.strip(),
+        details={"revoked_by": context.operator_id},
+    )
+    db.commit()
+    return LogoutResponse(status="revoked", jti=payload.jti.strip())
 
 
 @router.post(

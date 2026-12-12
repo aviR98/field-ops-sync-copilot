@@ -8,17 +8,26 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.db import get_db
-from app.models import TenantApiKey, TenantConfig, utc_now
+from app.models import OperatorUser, TenantApiKey, TenantConfig, utc_now
 from app.schemas import (
+    OperatorUserCreateRequest,
+    OperatorUserRecord,
     TenantApiKeyCreatedResponse,
     TenantApiKeyCreateRequest,
     TenantApiKeyRecord,
     TenantConfigRecord,
     TenantConfigUpdate,
     serialize_api_key,
+    serialize_operator_user,
     serialize_tenant_config,
 )
-from app.security import OperatorContext, hash_api_key, record_audit_log, require_roles
+from app.security import (
+    OperatorContext,
+    hash_api_key,
+    hash_password,
+    record_audit_log,
+    require_roles,
+)
 
 router = APIRouter(prefix="/tenant", tags=["tenant"])
 MAX_ACTIVE_API_KEYS_PER_TENANT = 25
@@ -190,3 +199,58 @@ def revoke_tenant_api_key(
     db.commit()
     db.refresh(row)
     return serialize_api_key(row)
+
+
+@router.get("/users", response_model=list[OperatorUserRecord])
+def list_tenant_users(
+    context: OperatorContext = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+) -> list[OperatorUserRecord]:
+    """List operator accounts registered under the caller's tenant."""
+    rows = db.scalars(
+        select(OperatorUser)
+        .where(OperatorUser.tenant_id == context.tenant_id)
+        .order_by(OperatorUser.id.desc())
+    ).all()
+    return [serialize_operator_user(row) for row in rows]
+
+
+@router.post("/users", response_model=OperatorUserRecord)
+def create_tenant_user(
+    payload: OperatorUserCreateRequest,
+    context: OperatorContext = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+) -> OperatorUserRecord:
+    """Provision a password-authenticated OperatorUser inside the caller's tenant."""
+    email = payload.email.strip().lower()
+    existing = db.scalar(
+        select(OperatorUser).where(
+            OperatorUser.tenant_id == context.tenant_id,
+            OperatorUser.email == email,
+        )
+    )
+    if existing is not None:
+        raise HTTPException(status_code=409, detail=f"Operator '{email}' already exists in tenant")
+
+    row = OperatorUser(
+        tenant_id=context.tenant_id,
+        email=email,
+        password_hash=hash_password(payload.password),
+        role=payload.role,
+        is_active=True,
+        created_at=utc_now(),
+    )
+    db.add(row)
+    db.flush()
+
+    record_audit_log(
+        db=db,
+        context=context,
+        action="user_created",
+        resource_type="operator_users",
+        resource_id=row.id,
+        details={"email": row.email, "role": row.role},
+    )
+    db.commit()
+    db.refresh(row)
+    return serialize_operator_user(row)
