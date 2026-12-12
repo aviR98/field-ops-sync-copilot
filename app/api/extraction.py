@@ -26,6 +26,7 @@ from app.security import (
 from app.services.erp_sync import enqueue_erp_sync
 from app.services.extractor import extract_work_order
 from app.services.pii_redactor import redact_pii
+from app.services.schema_templates import get_active_schema_definition
 
 router = APIRouter(tags=["extraction"])
 _extract_rate_limit = Depends(rate_limit("extract", "RATE_LIMIT_EXTRACT_PER_MIN", 120))
@@ -69,6 +70,7 @@ def extract_event_insight(
 
     persisted_cfg = db.get(TenantConfig, context.tenant_id)
     tenant_cfg = persisted_cfg or get_or_default_tenant_config(db, context.tenant_id)
+    active_schema = get_active_schema_definition(db, context.tenant_id)
     redaction = redact_pii(event.raw_notes)
     work_order = extract_work_order(
         redaction.redacted_text,
@@ -76,6 +78,7 @@ def extract_event_insight(
         confidence_threshold=tenant_cfg.auto_approve_confidence,
         financial_threshold_inr=tenant_cfg.financial_escalation_threshold_inr,
         llm_provider=persisted_cfg.llm_provider if persisted_cfg is not None else None,
+        schema_definition=active_schema,
     )
     review_status = "needs_review" if work_order.requires_human_review else "auto_approved"
 

@@ -330,3 +330,25 @@ class DistributedRateLimitBucket(Base):
         nullable=False,
         default=utc_now,
     )
+
+
+class TenantSchemaDefinition(Base):
+    """Per-tenant active vertical or custom JSON Schema definition for AI extraction."""
+
+    __tablename__ = "tenant_schema_definitions"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "template_key", name="uq_tenant_schemas_tenant_key"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    template_key: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    json_schema: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+    )

@@ -17,16 +17,26 @@ from app.schemas import (
     TenantApiKeyRecord,
     TenantConfigRecord,
     TenantConfigUpdate,
+    TenantSchemasResponse,
+    TenantSchemaTemplateInfo,
+    TenantSchemaUpdateRequest,
     serialize_api_key,
     serialize_operator_user,
     serialize_tenant_config,
+    serialize_tenant_schema,
 )
 from app.security import (
     OperatorContext,
+    get_operator_context,
     hash_api_key,
     hash_password,
     record_audit_log,
     require_roles,
+)
+from app.services.schema_templates import (
+    VERTICAL_TEMPLATES,
+    activate_tenant_schema,
+    get_active_schema_definition,
 )
 
 router = APIRouter(prefix="/tenant", tags=["tenant"])
@@ -254,3 +264,59 @@ def create_tenant_user(
     db.commit()
     db.refresh(row)
     return serialize_operator_user(row)
+
+
+def _available_template_infos() -> list[TenantSchemaTemplateInfo]:
+    return [
+        TenantSchemaTemplateInfo(
+            template_key=spec.template_key,
+            name=spec.name,
+            description=spec.description,
+            json_schema=spec.json_schema,
+        )
+        for spec in VERTICAL_TEMPLATES.values()
+    ]
+
+
+@router.get("/schemas", response_model=TenantSchemasResponse)
+def get_tenant_schemas(
+    context: OperatorContext = Depends(get_operator_context),
+    db: Session = Depends(get_db),
+) -> TenantSchemasResponse:
+    """Return the active vertical/custom extraction schema and available templates."""
+    active = get_active_schema_definition(db, context.tenant_id)
+    return TenantSchemasResponse(
+        active_schema=serialize_tenant_schema(active),
+        available_templates=_available_template_infos(),
+    )
+
+
+@router.put("/schemas", response_model=TenantSchemasResponse)
+def update_tenant_schema(
+    payload: TenantSchemaUpdateRequest,
+    context: OperatorContext = Depends(require_roles("ops_manager", "admin")),
+    db: Session = Depends(get_db),
+) -> TenantSchemasResponse:
+    """Activate a built-in vertical template or upsert a custom JSON schema definition."""
+    row = activate_tenant_schema(
+        db=db,
+        tenant_id=context.tenant_id,
+        template_key=payload.template_key,
+        name=payload.name,
+        description=payload.description,
+        json_schema=payload.json_schema,
+    )
+    record_audit_log(
+        db=db,
+        context=context,
+        action="tenant_schema_update",
+        resource_type="tenant_schema_definitions",
+        resource_id=row.template_key,
+        details={"template_key": row.template_key, "name": row.name},
+    )
+    db.commit()
+    db.refresh(row)
+    return TenantSchemasResponse(
+        active_schema=serialize_tenant_schema(row),
+        available_templates=_available_template_infos(),
+    )

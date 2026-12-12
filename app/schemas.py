@@ -16,6 +16,7 @@ from app.models import (
     QuarantinedEvent,
     TenantApiKey,
     TenantConfig,
+    TenantSchemaDefinition,
 )
 from app.services.hybrid_search import HybridSearchHit
 from app.url_guard import validate_safe_webhook_url
@@ -601,4 +602,63 @@ def serialize_operator_user(row: OperatorUser) -> OperatorUserRecord:
         role=role_val,
         is_active=row.is_active,
         created_at=to_utc_iso(row.created_at),
+    )
+
+
+class TenantSchemaTemplateInfo(BaseModel):
+    """Metadata describing a built-in vertical schema template."""
+
+    template_key: str
+    name: str
+    description: str
+    json_schema: dict[str, Any]
+
+
+class TenantSchemaDefinitionRecord(BaseModel):
+    """Active or saved schema definition for a tenant."""
+
+    id: int | None = None
+    tenant_id: str
+    template_key: str
+    name: str
+    description: str
+    json_schema: dict[str, Any]
+    is_active: bool = True
+    updated_at: str
+
+
+class TenantSchemaUpdateRequest(BaseModel):
+    """Request payload to activate a vertical template or save a custom schema."""
+
+    template_key: str = Field(..., min_length=1, max_length=64)
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    description: str | None = Field(default=None, max_length=1000)
+    json_schema: dict[str, Any] | None = None
+
+    @field_validator("json_schema")
+    @classmethod
+    def _validate_custom_schema(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is not None:
+            _measure_json_complexity(value)
+        return value
+
+
+class TenantSchemasResponse(BaseModel):
+    """Response returned by GET /tenant/schemas and PUT /tenant/schemas."""
+
+    active_schema: TenantSchemaDefinitionRecord
+    available_templates: list[TenantSchemaTemplateInfo]
+
+
+def serialize_tenant_schema(row: TenantSchemaDefinition) -> TenantSchemaDefinitionRecord:
+    """Convert a TenantSchemaDefinition ORM row to its Pydantic response schema."""
+    return TenantSchemaDefinitionRecord(
+        id=row.id,
+        tenant_id=row.tenant_id,
+        template_key=row.template_key,
+        name=row.name,
+        description=row.description,
+        json_schema=row.json_schema,
+        is_active=row.is_active,
+        updated_at=to_utc_iso(row.updated_at),
     )
