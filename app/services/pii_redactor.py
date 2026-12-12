@@ -24,7 +24,7 @@ PHONE_PATTERN = re.compile(
 # "signed off by Deepa K.", "operator: Vikram Rao", or "supervisor Amit Verma".
 PERSON_PATTERN = re.compile(
     r"\b(?P<prefix>(?:mgr|manager|contact|supervisor|operator|technician|tech|"
-    r"reported\s+by|assigned\s+to|signed\s+off\s+by|escalated\s+to)"
+    r"emergency\s+lead|lead|reported\s+by|assigned\s+to|signed\s+off\s+by|escalated\s+to)"
     r"(?:\s*:\s*|\s+))"
     r"(?P<name>[A-Z][a-z]{1,20}(?:\s+(?:[A-Z][a-z]{1,20}|[A-Z]\.))?)\b",
     flags=re.IGNORECASE,

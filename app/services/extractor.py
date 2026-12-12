@@ -121,6 +121,47 @@ def _classify_category(text_lower: str) -> tuple[IncidentCategory, str]:
         if cue in text_lower:
             return "safety_hazard", cue
 
+    # Check routine verification before bare hardware nouns when no fault cue is present.
+    fault_cues = (
+        "broken",
+        "failed",
+        "failure",
+        "malfunction",
+        "offline",
+        "kharab",
+        "band",
+        "smudged",
+        "missing",
+        "shortage",
+        "damaged",
+        "breach",
+        "compliance",
+    )
+    routine_cues = ("routine", "sab theek", "verified normal", "completed ok")
+    if any(r in text_lower for r in routine_cues) and not any(f in text_lower for f in fault_cues):
+        for r in routine_cues:
+            if r in text_lower:
+                return "routine_audit", r
+
+    compliance_cues = (
+        "compliance",
+        "audit fail",
+        "seal broken",
+        "broken seal",
+        "expired cert",
+        "fda",
+        "fssai",
+        "osha",
+        "temperature breach",
+        "sla breach",
+        "uncalibrated",
+        "missing log",
+        "missing calibration",
+    )
+    for cue in compliance_cues:
+        if cue in text_lower:
+            return "compliance_gap", cue
+
     shrinkage_cues = (
         "missing",
         "shortage",
@@ -164,23 +205,6 @@ def _classify_category(text_lower: str) -> tuple[IncidentCategory, str]:
         if cue in text_lower:
             return "equipment_failure", cue
 
-    compliance_cues = (
-        "compliance",
-        "audit fail",
-        "seal broken",
-        "expired cert",
-        "fda",
-        "fssai",
-        "osha",
-        "temperature breach",
-        "sla breach",
-        "uncalibrated",
-        "missing log",
-    )
-    for cue in compliance_cues:
-        if cue in text_lower:
-            return "compliance_gap", cue
-
     return "routine_audit", ""
 
 
@@ -211,10 +235,8 @@ def _classify_urgency(
         "escalat",
         "jaldi",
         "broken",
-        "failed",
         "damaged",
         "shortage",
-        "missing",
     )
     low_cues = ("routine", "scheduled", "completed", "verified", "normal", "ok", "theek")
 
@@ -224,6 +246,10 @@ def _classify_urgency(
         cue in text_lower for cue in high_cues
     ):
         return "high", 0.90
+    if category == "inventory_shrinkage" and ("missing" in text_lower or "lost" in text_lower):
+        return "high", 0.89
+    if "failed" in text_lower and "replaced" not in text_lower:
+        return "high", 0.88
     if any(cue in text_lower for cue in low_cues) and category == "routine_audit":
         return "low", 0.93
     if category == "routine_audit":

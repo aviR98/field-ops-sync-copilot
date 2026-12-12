@@ -1,4 +1,4 @@
-.PHONY: run lint test seed check
+.PHONY: run lint test seed eval check
 
 run:
 	./venv/bin/uvicorn app.main:app --reload
@@ -11,5 +11,8 @@ test:
 
 seed:
 	./venv/bin/python scripts/generate_enterprise_data.py --count 10000
+
+eval:
+	./venv/bin/python evals/run_evals.py
 
 check: lint test
