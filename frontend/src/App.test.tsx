@@ -7,6 +7,7 @@ describe("Ops Control Plane E2E Flows", () => {
   const fetchMock = vi.fn();
 
   beforeEach(() => {
+    window.localStorage.clear();
     const sampleInsight = {
       id: 3,
       event_id: 10,
@@ -172,6 +173,116 @@ describe("Ops Control Plane E2E Flows", () => {
           )
         );
       }
+      if (url.endsWith("/auth/demo-login") && method === "POST") {
+        const parsedBody = JSON.parse(String(init?.body ?? "{}")) as {
+          email: string;
+          tenant_id: string;
+          role: string;
+        };
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              access_token: `jwt-${parsedBody.role}-${parsedBody.tenant_id}`,
+              token_type: "bearer",
+              expires_in: 86400,
+              user: {
+                email: parsedBody.email,
+                tenant_id: parsedBody.tenant_id,
+                role: parsedBody.role,
+              },
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.endsWith("/ingest/batch") && method === "POST") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              total: 2,
+              ingested: 2,
+              duplicate_ignored: 0,
+              conflicts: 0,
+              quarantined: 0,
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.endsWith("/quarantine/bulk-heal") && method === "POST") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ matched: 1, replayed: 1, still_quarantined: 0 }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.endsWith("/tenant/config") && method === "GET") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              tenant_id: "default_tenant",
+              display_name: "BLR Retail",
+              auto_approve_confidence: 0.85,
+              financial_escalation_threshold_inr: 50000,
+              llm_provider: "heuristic",
+              erp_webhook_url: null,
+              updated_at: "2026-12-12T10:00:00+00:00",
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.endsWith("/tenant/config") && method === "PUT") {
+        const upd = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              tenant_id: "default_tenant",
+              ...upd,
+              updated_at: "2026-12-12T10:05:00+00:00",
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.endsWith("/tenant/api-keys") && method === "GET") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([
+              {
+                id: 9,
+                tenant_id: "coldchain_west",
+                key_prefix: "fops_live_abc12",
+                label: "scanner-fleet",
+                role: "field_tech",
+                is_active: true,
+                created_at: "2026-12-12T10:00:00+00:00",
+              },
+            ]),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.endsWith("/tenant/api-keys") && method === "POST") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              api_key: "fops_live_secret_token_once",
+              record: {
+                id: 11,
+                tenant_id: "coldchain_west",
+                key_prefix: "fops_live_secret",
+                label: "dock-scanner",
+                role: "field_tech",
+                is_active: true,
+                created_at: "2026-12-12T10:02:00+00:00",
+              },
+            }),
+            { status: 200 }
+          )
+        );
+      }
       if (url.endsWith("/erp-sync/dispatch") && method === "POST") {
         return Promise.resolve(
           new Response(
@@ -193,17 +304,22 @@ describe("Ops Control Plane E2E Flows", () => {
   });
 
   afterEach(() => {
+    window.localStorage.clear();
     vi.unstubAllGlobals();
     fetchMock.mockReset();
   });
 
-  it("optimizes API calls, formats labels, and completes all 4 tab flows", async () => {
+  it("completes Demo Login Gate, lazy tab flows, bulk heal, batch upload, and workspace settings", async () => {
     const user = userEvent.setup();
     render(<App />);
 
-    // 1. Lazy tab loading: Telemetry initial load fetches only /metrics, /events, and /review-queue?status=all (3 calls)
+    // 0. Starts at Demo Login Gate -> 1-click preset signs in via /auth/demo-login
+    expect(screen.getByText(/1-Click Demo Workspaces/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Ops Manager — BLR Retail/i }));
+
+    // 1. Lazy tab loading: Telemetry initial load fetches 1 login + 3 data calls = 4 calls total
     await waitFor(() => expect(screen.getAllByText("BLR-WH-01").length).toBeGreaterThanOrEqual(1));
-    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
     expect(screen.getAllByText("Not Extracted").length).toBeGreaterThanOrEqual(1);
 
     await user.click(screen.getByRole("button", { name: "Extract Insight" }));
@@ -216,13 +332,30 @@ describe("Ops Control Plane E2E Flows", () => {
     await user.click(screen.getByRole("button", { name: "Send Event" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
 
+    // CSV/JSONL batch upload works
+    const fileInput = screen.getByLabelText("Upload CSV or JSONL batch");
+    const csvFile = new File(
+      ["idempotency_key,device_id,site_code,raw_notes,payload\nc1,d1,BLR-WH-01,OK,{}\n"],
+      "audit.csv",
+      { type: "text/csv" }
+    );
+    await user.upload(fileInput, csvFile);
+    await waitFor(() =>
+      expect(screen.getByText(/Batch upload complete: 2 rows/i)).toBeInTheDocument()
+    );
+
     const searchInput = screen.getByPlaceholderText(/Search SKU-90210/i);
     await user.type(searchInput, "SKU-90210");
     await user.click(screen.getByRole("button", { name: "Search" }));
     await waitFor(() => expect(screen.getByText("0.0328")).toBeInTheDocument());
 
-    // 2. Dead-letter quarantine inline helper + replay
+    // 2. Dead-letter quarantine: Bulk Auto-Heal + individual Patch & Replay
     await user.click(screen.getByRole("button", { name: /Dead-Letter Quarantine/i }));
+    await user.click(screen.getByRole("button", { name: /Run Bulk Auto-Heal/i }));
+    await waitFor(() =>
+      expect(screen.getByText(/Bulk auto-heal: 1 of 1 replayed/i)).toBeInTheDocument()
+    );
+
     const editor = screen.getByLabelText("Quarantine JSON 7");
     fireEvent.change(editor, {
       target: {
@@ -251,6 +384,27 @@ describe("Ops Control Plane E2E Flows", () => {
     await user.click(screen.getByRole("button", { name: /Dispatch to Legacy ERP/i }));
     await waitFor(() =>
       expect(screen.getByText(/ERP dispatch complete: 1 synced/i)).toBeInTheDocument()
+    );
+
+    // 5. Switch to Admin workspace -> configure policy & mint API key
+    await user.click(screen.getByRole("button", { name: /Sign Out \/ Switch Workspace/i }));
+    await waitFor(() => expect(screen.getByText(/1-Click Demo Workspaces/i)).toBeInTheDocument());
+    await user.click(screen.getByRole("button", { name: /Admin — Cold-Chain West/i }));
+    await waitFor(() => expect(screen.getAllByText("BLR-WH-01").length).toBeGreaterThanOrEqual(1));
+
+    await user.click(screen.getByRole("button", { name: /Workspace & API Keys/i }));
+    await waitFor(() =>
+      expect(screen.getByLabelText("Financial Escalation Threshold (INR)")).toHaveValue(50000)
+    );
+    await user.click(screen.getByRole("button", { name: /Save Workspace Policy/i }));
+    await waitFor(() =>
+      expect(screen.getByText(/Workspace extraction policy saved/i)).toBeInTheDocument()
+    );
+
+    await user.type(screen.getByLabelText("New API key label"), "dock-scanner");
+    await user.click(screen.getByRole("button", { name: /Generate API Key/i }));
+    await waitFor(() =>
+      expect(screen.getByText("fops_live_secret_token_once")).toBeInTheDocument()
     );
   });
 });

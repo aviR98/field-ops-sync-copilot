@@ -4,7 +4,7 @@
 ![FastAPI 0.115.6](https://img.shields.io/badge/FastAPI-0.115.6-009688?logo=fastapi&logoColor=white)
 ![PostgreSQL 16 + pgvector](https://img.shields.io/badge/PostgreSQL%2016%20%2B%20pgvector-SQLAlchemy%202.0-4169E1?logo=postgresql&logoColor=white)
 ![React 19 + TypeScript](https://img.shields.io/badge/React%2019%20%2B%20TypeScript-Vite%206%20%2B%20Vitest-61DAFB?logo=react&logoColor=black)
-![CI: pytest + ruff](https://img.shields.io/badge/CI-pytest%20(23%2F23)%20%2B%20ruff-2ea44f)
+![CI: pytest + ruff](https://img.shields.io/badge/CI-pytest%20(30%2F30)%20%2B%20ruff-2ea44f)
 ![Golden Evals](https://img.shields.io/badge/Golden%20Evals-5%2F5%20Gates%20PASS-brightgreen)
 
 **Repository:** [`aviR98/field-ops-sync-copilot`](https://github.com/aviR98/field-ops-sync-copilot)
@@ -47,13 +47,13 @@ flowchart LR
 
 | # | Real-World FDE Problem | Production Failure Mode | Architectural Solution | Key Code Artifacts |
 | --- | --- | --- | --- | --- |
-| 1 | **Dirty, Unreliable Edge Ingestion** | Flaky 4G mobile retries trigger duplicate ERP work orders; check-then-insert races fail under concurrency. | Client `idempotency_key` validated with Pydantic v2, backed by a DB `UNIQUE` index and `IntegrityError` rollback/re-fetch recovery. | [`app/api/ingest.py`](app/api/ingest.py), [`app/schemas.py`](app/schemas.py), [`app/models.py`](app/models.py) |
-| 2 | **Schema Drift & Legacy ERP Sync** | Unpatched firmware or AS/400 connectors emit missing fields, empty keys, or stringified payloads that get dropped on `422`. | `AuditEvent.model_validate()` catches `ValidationError`, persists drifted payloads to `quarantined_events` (`HTTP 202`), and supports inline patch & replay. | [`app/api/quarantine.py`](app/api/quarantine.py), [`app/models.py`](app/models.py), [`tests/test_ingest.py`](tests/test_ingest.py) |
-| 3 | **Unstructured Data Extraction & Grounding** | Unconstrained LLM JSON hallucinates SKUs, omits currency impact, or invents non-existent failure evidence. | Strict `ExtractedWorkOrder` schema + `verify_grounding()` checking every `evidence_span` verbatim in `redacted_notes`, downgrading ungrounded outputs `< 0.70`. | [`app/services/extractor.py`](app/services/extractor.py), [`tests/test_extraction.py`](tests/test_extraction.py) |
+| 1 | **Dirty, Unreliable Edge Ingestion** | Flaky 4G mobile retries trigger duplicate ERP work orders; buggy clients reuse keys with mutated payloads; check-then-insert races fail under concurrency. | Client `idempotency_key` + SHA-256 `payload_hash` validated with Pydantic v2 (`200 duplicate_ignored` on identical retry, `409 Conflict` on mutated payload), plus `POST /ingest/batch` for JSON/JSONL/CSV. | [`app/api/ingest.py`](app/api/ingest.py), [`app/schemas.py`](app/schemas.py), [`app/models.py`](app/models.py) |
+| 2 | **Schema Drift & Legacy ERP Sync** | Unpatched firmware or AS/400 connectors emit missing fields, empty keys, or stringified payloads that get dropped on `422`. | `AuditEvent.model_validate()` catches `ValidationError`, persists drifted payloads to `quarantined_events` (`HTTP 202`), and supports inline patch & replay plus rule-based `POST /quarantine/bulk-heal`. | [`app/api/quarantine.py`](app/api/quarantine.py), [`app/models.py`](app/models.py), [`tests/test_bulk_heal_and_batch.py`](tests/test_bulk_heal_and_batch.py) |
+| 3 | **Unstructured Data Extraction & Grounding** | Unconstrained LLM JSON hallucinates SKUs, omits currency impact, or invents non-existent failure evidence. | Strict `ExtractedWorkOrder` schema + `verify_grounding()` checking every `evidence_span` verbatim in `redacted_notes`, downgrading ungrounded outputs `< 0.70`, with BYOM OpenAI/Ollama + offline fallback. | [`app/services/extractor.py`](app/services/extractor.py), [`tests/test_extraction.py`](tests/test_extraction.py) |
 | 4 | **Hybrid Retrieval over Multi-Tenant Docs** | Pure vector search misses exact `SKU-XXXXX` / `site_code` tokens; naive vector stores risk cross-tenant leakage. | SQL `WHERE tenant_id = ?` pre-filtering + `pgvector` HNSW cosine & `tsvector` GIN on Postgres (BM25 + stored 128-dim cosine fallback on SQLite) fused via RRF (`k=60`). | [`app/services/hybrid_search.py`](app/services/hybrid_search.py), [`alembic/versions/0002_pgvector_and_erp_outbox.py`](alembic/versions/0002_pgvector_and_erp_outbox.py), [`tests/test_hybrid_search.py`](tests/test_hybrid_search.py) |
 | 5 | **Silent AI Degradation & Evaluation** | Prompt, regex, or heuristic edits silently regress PII scrubbing, Hindi/English classification, or SKU extraction in production. | 50-example golden dataset (`evals/golden_dataset.jsonl`) + CI runner enforcing hard pass/fail gates and outputting JSON + Markdown reports. | [`evals/golden_dataset.jsonl`](evals/golden_dataset.jsonl), [`evals/run_evals.py`](evals/run_evals.py), [`tests/test_evals.py`](tests/test_evals.py) |
-| 6 | **Human-in-the-Loop (HITL) & ERP Outbox** | High-value write-offs (`> ₹50,000`) need sign-off, and legacy ERP outages cause cascading retry storms. | Confidence/value router, 4-tab React Ops Console (Vitest E2E tested), transactional `erp_sync_outbox`, and 3-failure `CircuitBreaker` dispatcher. | [`frontend/src/App.tsx`](frontend/src/App.tsx), [`app/services/erp_sync.py`](app/services/erp_sync.py), [`app/api/erp_sync.py`](app/api/erp_sync.py) |
-| 7 | **Enterprise Security, RBAC & PII Redaction** | Unverified headers can be spoofed; technician notes leak PII to LLMs/logs. | Pre-LLM `redact_pii()`, HS256/OIDC `Authorization: Bearer` JWT auth (`AUTH_MODE=jwt`), `require_roles` RBAC, and immutable `AuditLog`. | [`app/services/pii_redactor.py`](app/services/pii_redactor.py), [`app/security.py`](app/security.py), [`tests/test_auth_and_erp.py`](tests/test_auth_and_erp.py) |
+| 6 | **Human-in-the-Loop (HITL) & ERP Outbox** | High-value write-offs (`> ₹50,000`) need sign-off, and legacy ERP outages cause cascading retry storms. | Per-tenant configurable confidence/value router, 5-tab React Ops Console (with Bulk Auto-Heal, CSV/JSONL Upload & Workspace Settings), transactional `erp_sync_outbox`, and 3-failure `CircuitBreaker`. | [`frontend/src/App.tsx`](frontend/src/App.tsx), [`app/services/erp_sync.py`](app/services/erp_sync.py), [`app/api/tenants.py`](app/api/tenants.py) |
+| 7 | **Enterprise Security, RBAC & PII Redaction** | Unverified headers can be spoofed; technician notes leak PII to LLMs/logs. | Pre-LLM `redact_pii()`, HS256/OIDC `Authorization: Bearer` JWT (`POST /auth/demo-login`), scoped `X-API-Key` (`fops_live_*`) auth, `require_roles` RBAC, and immutable `AuditLog`. | [`app/services/pii_redactor.py`](app/services/pii_redactor.py), [`app/security.py`](app/security.py), [`tests/test_auth_and_tenant_config.py`](tests/test_auth_and_tenant_config.py) |
 | 8 | **Ambiguous Scoping & Production Operations** | Stakeholders lack clear trade-off framing, and on-call engineers lack index tuning, P95 debugging, or rollback playbooks. | Executive VP-ready scoping & trade-off memo plus production PostgreSQL indexing, latency triage, and backup/rollback runbook. | [`docs/SCOPING_MEMO.md`](docs/SCOPING_MEMO.md), [`docs/RUNBOOK.md`](docs/RUNBOOK.md) |
 
 ---
@@ -120,7 +120,7 @@ echo "DATABASE_URL=sqlite:///./field_ops.db" > .env
 make run
 ```
 
-### 2. Frontend Ops Control Plane (`npm run dev`)
+### 2. Frontend Ops Control Plane & Demo Login Flow (`npm run dev`)
 
 ```bash
 cd frontend
@@ -128,33 +128,70 @@ npm install
 npm run dev   # starts Vite React UI on http://localhost:5173
 ```
 
-### 3. Tests, Golden Evals & 10k Data Generator
+**Demo Login Flow:** Opening the UI presents [`frontend/src/LoginGate.tsx`](frontend/src/LoginGate.tsx) with 1-click workspace presets (*Ops Manager — BLR Retail*, *Admin — Cold-Chain West*, *Field Technician*) plus custom email/tenant/role sign-in. Submitting calls `POST /auth/demo-login` (optionally gated by `DEMO_PASSCODE`), persists the signed HS256 Bearer JWT in `localStorage`, attaches `Authorization: Bearer <token>` on every API call, and unlocks **Live Telemetry & Search** (with CSV/JSONL batch upload), **Dead-Letter Quarantine** (with Bulk Auto-Heal rule bar), **HITL Review Queue**, **ERP Sync Outbox**, and **Workspace & API Keys**.
+
+### 3. Self-Serve Single-VPS Production Deployment (`docker-compose.prod.yml`)
+
+Deploy the complete stack behind Nginx (SPA + `/api/` reverse proxy) on any single Linux VM / VPS:
 
 ```bash
-make check    # runs ./venv/bin/ruff check . and ./venv/bin/pytest -v (23/23 tests)
+# 1. Start PostgreSQL 16 + pgvector, Alembic + FastAPI (JWT mode), and Nginx UI on port 80
+export JWT_SECRET="$(openssl rand -hex 32)"
+docker compose -f docker-compose.prod.yml up --build -d
+
+# 2. (Optional) Protect the public Demo Login with a passcode
+# DEMO_PASSCODE=my-team-passcode docker compose -f docker-compose.prod.yml up -d api
+```
+
+### 4. BYOM / Self-Hosted Ollama LLM Setup (Zero API Cost)
+
+Run local Llama extraction alongside Postgres + FastAPI and switch any tenant's provider to `ollama` in **Workspace & API Keys** (`PUT /tenant/config`):
+
+```bash
+# Start production stack with the optional Ollama container profile
+docker compose -f docker-compose.prod.yml --profile ollama up --build -d
+docker exec -it field_ops_prod_ollama ollama pull llama3.2
+
+# Or point a local uvicorn server to Ollama running on localhost:11434
+export OLLAMA_BASE_URL=http://localhost:11434
+export OLLAMA_MODEL=llama3.2
+```
+
+### 5. Tests, Golden Evals & 10k Data Generator
+
+```bash
+make check    # runs ./venv/bin/ruff check . and ./venv/bin/pytest -v (30/30 tests)
 make ui-test  # runs Vitest + React Testing Library UI E2E suite in frontend/
 make migrate  # applies Alembic migrations (alembic upgrade head)
 make eval     # runs 50-case golden evaluation harness & enforces CI quality gates
 make seed     # generates 10,000 dirty enterprise records -> data/enterprise_events_10k.jsonl
 ```
 
-### 4. Core API Endpoints Reference
+### 6. Core API Endpoints Reference
 
-| Method | Endpoint | Headers / RBAC | Purpose |
+| Method | Endpoint | Auth / RBAC | Purpose |
 | --- | --- | --- | --- |
 | `GET` | `/health` | Public | Service liveness check and UTC ISO timestamp |
-| `GET` | `/metrics` | `X-Tenant-ID` | Real-time tenant counts (processed, open quarantine, HITL queue, PII scrubbed) |
-| `POST` | `/ingest` | `X-Tenant-ID` | Idempotent ingestion (`200 ingested` / `200 duplicate_ignored` / `202 quarantined`) |
-| `GET` | `/events` | `X-Tenant-ID` | Paginated `processed_events` (`site_code`, `limit`, `offset`) |
-| `GET` | `/events/export` | `X-Tenant-ID`, `ops_manager` \| `admin` | PII-redacted tenant export + immutable `data_export` audit log |
-| `GET` | `/quarantine` | `X-Tenant-ID` | Paginated `quarantined_events` (`status=quarantined` \| `replayed`) |
-| `POST` | `/quarantine/{quarantine_id}/replay` | `X-Tenant-ID`, `ops_manager` \| `admin` | Validate patched payload, promote to `processed_events`, log `quarantine_replay` |
-| `POST` | `/events/{event_id}/extract` | `X-Tenant-ID` | Scrub PII, extract `ExtractedWorkOrder`, verify grounding, route confidence/value |
-| `GET` | `/review-queue` | `X-Tenant-ID` | Paginated `extracted_insights` (`needs_review`, `auto_approved`, `approved`, `rejected`, `all`) |
-| `POST` | `/review-queue/{insight_id}/decision` | `X-Tenant-ID`, `ops_manager` \| `admin` | Approve/reject extracted insight + immutable `review_decision` audit log |
-| `GET` | `/search` | `X-Tenant-ID` / JWT | Tenant-isolated hybrid `pgvector`/BM25 + semantic RRF search (`q`, `site_code`, `limit`) |
-| `POST` | `/auth/token` | Dev mode only (`403` if `AUTH_MODE=jwt`) | Mints signed HS256 Bearer JWT for local testing |
-| `GET` | `/erp-sync/outbox` | `X-Tenant-ID` / JWT | Lists outbound legacy ERP sync jobs (`pending`, `synced`, `retry_scheduled`, `failed`) |
+| `POST` | `/auth/demo-login` | Public (`DEMO_PASSCODE` optional) | Issues 24h signed HS256 JWT for workspace login UI |
+| `POST` | `/auth/token` | Dev mode only (`403` if `AUTH_MODE=jwt`) | Mints signed HS256 Bearer JWT for CLI testing |
+| `GET` | `/metrics` | Tenant Context (JWT / API Key / Dev Headers) | Real-time tenant counts (processed, quarantine, HITL, PII scrubbed) |
+| `POST` | `/ingest` | Tenant Context | Idempotent ingestion (`200 ingested` / `200 duplicate_ignored` / `202 quarantined` / `409 conflict`) |
+| `POST` | `/ingest/batch` | Tenant Context | Batch ingest JSON list, raw JSONL, or multipart CSV upload with quarantine summary |
+| `GET` | `/events` | Tenant Context | Paginated `processed_events` (`site_code`, `limit`, `offset`) |
+| `GET` | `/events/export` | `ops_manager` \| `admin` | PII-redacted tenant export + immutable `data_export` audit log |
+| `GET` | `/quarantine` | Tenant Context | Paginated `quarantined_events` (`status=quarantined` \| `replayed`) |
+| `POST` | `/quarantine/{quarantine_id}/replay` | `ops_manager` \| `admin` | Validate patched payload, promote to `processed_events`, log `quarantine_replay` |
+| `POST` | `/quarantine/bulk-heal` | `ops_manager` \| `admin` | Apply field renames + defaults across open tenant quarantine rows |
+| `POST` | `/events/{event_id}/extract` | Tenant Context | Scrub PII, extract `ExtractedWorkOrder`, verify spans, apply tenant thresholds |
+| `GET` | `/review-queue` | Tenant Context | Paginated `extracted_insights` (`needs_review`, `auto_approved`, `approved`, `rejected`, `all`) |
+| `POST` | `/review-queue/{insight_id}/decision` | `ops_manager` \| `admin` | Approve/reject extracted insight + immutable `review_decision` audit log |
+| `GET` | `/search` | Tenant Context | Tenant-isolated hybrid `pgvector`/BM25 + semantic RRF search (`q`, `site_code`, `limit`) |
+| `GET` | `/tenant/config` | `ops_manager` \| `admin` | Read tenant confidence cutoff, INR threshold, LLM provider (`heuristic` \| `ollama` \| `openai`), webhook |
+| `PUT` | `/tenant/config` | `ops_manager` \| `admin` | Update per-tenant AI routing thresholds, LLM provider, and ERP webhook URL |
+| `GET` | `/tenant/api-keys` | `admin` | List tenant machine-to-machine `fops_live_*` API keys |
+| `POST` | `/tenant/api-keys` | `admin` | Mint a scoped `X-API-Key` (plaintext returned once, SHA-256 stored) |
+| `DELETE` | `/tenant/api-keys/{key_id}` | `admin` | Revoke an existing tenant API key (`X-API-Key` immediately returns `401`) |
+| `GET` | `/erp-sync/outbox` | Tenant Context | Lists outbound legacy ERP sync jobs (`pending`, `synced`, `retry_scheduled`, `failed`) |
 | `POST` | `/erp-sync/dispatch` | `ops_manager` \| `admin` | Flushes ERP outbox through `CircuitBreaker` & logs `erp_dispatch` |
 | `GET` | `/erp-sync/circuit` | Public | Returns current legacy ERP circuit breaker state (`closed` \| `open` \| `half_open`) |
 | `GET` | `/audit-logs` | `ops_manager` \| `admin` | Paginated immutable `audit_logs` (`action`, `limit`, `offset`) |
@@ -173,26 +210,32 @@ make seed     # generates 10,000 dirty enterprise records -> data/enterprise_eve
 │   ├── env.py                       # Alembic environment (SQLite + PostgreSQL 16)
 │   ├── script.py.mako
 │   └── versions/
-│       └── 0001_initial_schema.py   # Initial migration for all 4 core tables & indexes
+│       ├── 0001_initial_schema.py
+│       ├── 0002_pgvector_and_erp_outbox.py
+│       └── 0003_tenant_config_and_payload_hash.py
 ├── app/
 │   ├── __init__.py
 │   ├── db.py                        # SQLAlchemy engine, SessionLocal, get_db & init_db
 │   ├── logging_config.py            # Structured single-line JSON logger
-│   ├── main.py                      # FastAPI app factory, CORS, routers & lifespan
-│   ├── models.py                    # ProcessedEvent, QuarantinedEvent, ExtractedInsight, AuditLog
+│   ├── main.py                      # FastAPI app factory, CORS, 409 handler, routers & lifespan
+│   ├── models.py                    # ProcessedEvent, QuarantinedEvent, ExtractedInsight, AuditLog, ErpSyncJob, TenantConfig, TenantApiKey
 │   ├── schemas.py                   # Pydantic v2 boundary schemas & ORM serializers
-│   ├── security.py                  # X-Tenant-ID / X-Operator-Role RBAC & immutable audit logger
+│   ├── security.py                  # Bearer JWT / X-API-Key / Dev-Header RBAC & immutable audit logger
 │   ├── api/
 │   │   ├── __init__.py
 │   │   ├── audit.py                 # GET /audit-logs
+│   │   ├── auth.py                  # POST /auth/demo-login, POST /auth/token
+│   │   ├── erp_sync.py              # GET /erp-sync/outbox, POST /erp-sync/dispatch, GET /erp-sync/circuit
 │   │   ├── extraction.py            # POST /events/{id}/extract, GET /review-queue, decision
-│   │   ├── ingest.py                # POST /ingest, GET /events, GET /events/export
-│   │   ├── quarantine.py            # GET /quarantine, POST /quarantine/{id}/replay
-│   │   ├── search.py                # GET /search (hybrid BM25 + semantic RRF)
-│   │   └── system.py                # GET /health, GET /metrics
+│   │   ├── ingest.py                # POST /ingest, POST /ingest/batch, GET /events, GET /events/export
+│   │   ├── quarantine.py            # GET /quarantine, POST /quarantine/{id}/replay, POST /quarantine/bulk-heal
+│   │   ├── search.py                # GET /search (hybrid pgvector/BM25 + semantic RRF)
+│   │   ├── system.py                # GET /health, GET /metrics
+│   │   └── tenants.py               # GET/PUT /tenant/config, GET/POST/DELETE /tenant/api-keys
 │   └── services/
-│       ├── extractor.py             # Grounded ExtractedWorkOrder extraction + span verifier
-│       ├── hybrid_search.py         # Tenant-isolated BM25 + 128-dim cosine RRF search
+│       ├── erp_sync.py              # Transactional ERP outbox & CircuitBreaker dispatcher
+│       ├── extractor.py             # Grounded ExtractedWorkOrder extraction (OpenAI/Ollama/Heuristic) + verifier
+│       ├── hybrid_search.py         # Tenant-isolated pgvector/tsvector + BM25/cosine RRF search
 │       └── pii_redactor.py          # Pre-LLM deterministic PII scrubber
 ├── docs/
 │   ├── SCOPING_MEMO.md              # 1-page FDE architectural trade-off & rollout memo
@@ -203,18 +246,26 @@ make seed     # generates 10,000 dirty enterprise records -> data/enterprise_eve
 │   ├── latest_eval_report.md        # Markdown summary of CI quality gates
 │   └── run_evals.py                 # Evaluation runner enforcing pass/fail CI gates
 ├── frontend/
-│   ├── Dockerfile                   # Multi-stage Node 22 build + Nginx static server
+│   ├── Dockerfile                   # Multi-stage Node 22 build + Nginx static + /api/ proxy
+│   ├── nginx.conf                   # SPA fallback + reverse proxy to FastAPI backend
 │   ├── index.html
-│   ├── package.json                 # React 19 + TypeScript + Vite 6
+│   ├── package.json                 # React 19 + TypeScript + Vite 6 + Vitest
 │   └── src/
-│       ├── App.tsx                  # 3-tab Ops Control Plane (Telemetry/Search, Quarantine, HITL)
+│       ├── App.tsx                  # 5-tab Ops Control Plane (Telemetry, Quarantine, HITL, ERP Outbox, Workspace Settings)
 │       ├── App.css
-│       ├── api.ts                   # Typed FastAPI client with tenant & role headers
+│       ├── App.test.tsx             # Vitest + React Testing Library E2E suite
+│       ├── LoginGate.tsx            # 1-click Demo Workspace Login Gate
+│       ├── api.ts                   # Typed FastAPI client with Bearer JWT & FormData batch upload
+│       ├── formatters.ts            # Human-readable status, INR & timestamp formatters
 │       ├── main.tsx
 │       └── vite-env.d.ts
 ├── scripts/
-│   └── generate_enterprise_data.py  # 10k stratified dirty dataset generator + benchmark runner
+│   ├── generate_enterprise_data.py  # 10k stratified dirty dataset generator + benchmark runner
+│   └── seed_live_demo.py            # Interactive demo database seeder
 ├── tests/
+│   ├── test_auth_and_erp.py         # JWT auth, PII boundary, pgvector dialect, ERP outbox & circuit breaker tests
+│   ├── test_auth_and_tenant_config.py # 409 hash conflict, demo-login JWT, X-API-Key, tenant rules & Ollama tests
+│   ├── test_bulk_heal_and_batch.py  # Rule-based bulk quarantine auto-healing & JSON/CSV/JSONL batch ingest tests
 │   ├── test_evals.py                # Golden-dataset CI gate verification
 │   ├── test_extraction.py           # PII scrubbing, grounding & > ₹50k routing tests
 │   ├── test_hybrid_search.py        # RRF ranking, tenant isolation & RBAC audit log tests
@@ -224,9 +275,10 @@ make seed     # generates 10,000 dirty enterprise records -> data/enterprise_eve
 ├── .env.example                     # Sample PostgreSQL 16 connection string
 ├── AGENTS.md                        # Repository engineering standards & Definition of Done
 ├── Dockerfile                       # FastAPI + Alembic production container image
-├── Makefile                         # run, lint, test, migrate, seed, eval, check
+├── Makefile                         # run, lint, test, migrate, seed, demo-seed, eval, ui-test, check
 ├── alembic.ini                      # Alembic migration configuration
-├── docker-compose.yml               # Full-stack Compose (Postgres 16 + FastAPI + React/Nginx)
+├── docker-compose.yml               # Local full-stack Compose (pgvector Postgres 16 + FastAPI + React/Nginx)
+├── docker-compose.prod.yml          # Single-VPS production Compose (pgvector + API + Nginx + optional Ollama)
 ├── pyproject.toml                   # Ruff & pytest configuration
 ├── requirements.txt                 # Pinned Python dependencies
 └── README.md

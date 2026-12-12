@@ -96,6 +96,70 @@ export interface ErpSyncJobRecord {
   synced_at: string | null;
 }
 
+export interface DemoSession {
+  access_token: string;
+  token_type: string;
+  expires_in: number;
+  user: {
+    email: string;
+    tenant_id: string;
+    role: OperatorRole;
+  };
+}
+
+export interface TenantConfigRecord {
+  tenant_id: string;
+  display_name: string;
+  auto_approve_confidence: number;
+  financial_escalation_threshold_inr: number;
+  llm_provider: "heuristic" | "ollama" | "openai";
+  erp_webhook_url: string | null;
+  updated_at: string;
+}
+
+export interface TenantConfigUpdate {
+  display_name?: string | null;
+  auto_approve_confidence: number;
+  financial_escalation_threshold_inr: number;
+  llm_provider: "heuristic" | "ollama" | "openai";
+  erp_webhook_url?: string | null;
+}
+
+export interface TenantApiKeyRecord {
+  id: number;
+  tenant_id: string;
+  key_prefix: string;
+  label: string;
+  role: OperatorRole;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface TenantApiKeyCreatedResponse {
+  api_key: string;
+  record: TenantApiKeyRecord;
+}
+
+export interface BulkHealRequest {
+  field_renames: Record<string, string>;
+  default_values: Record<string, unknown>;
+  limit?: number;
+}
+
+export interface BulkHealResponse {
+  matched: number;
+  replayed: number;
+  still_quarantined: number;
+}
+
+export interface BatchIngestSummary {
+  total: number;
+  ingested: number;
+  duplicate_ignored: number;
+  conflicts: number;
+  quarantined: number;
+}
+
 export interface ErpDispatchSummary {
   processed: number;
   synced: number;
@@ -114,10 +178,12 @@ async function apiFetch<T>(
   signal?: AbortSignal
 ): Promise<T> {
   const authHeaders: Record<string, string> = {
-    "Content-Type": "application/json",
     "X-Tenant-ID": headersCtx.tenantId,
     "X-Operator-Role": headersCtx.role,
   };
+  if (!(init?.body instanceof FormData)) {
+    authHeaders["Content-Type"] = "application/json";
+  }
   if (headersCtx.bearerToken?.trim()) {
     authHeaders.Authorization = `Bearer ${headersCtx.bearerToken.trim()}`;
   }
@@ -234,5 +300,91 @@ export function ingestRawEvent(
   return apiFetch("/ingest", ctx, {
     method: "POST",
     body: JSON.stringify(rawPayload),
+  });
+}
+
+export async function demoLogin(
+  email: string,
+  tenantId: string,
+  role: OperatorRole,
+  demoPasscode?: string
+): Promise<DemoSession> {
+  const res = await fetch(`${API_BASE}/auth/demo-login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      email,
+      tenant_id: tenantId,
+      role,
+      demo_passcode: demoPasscode?.trim() || null,
+    }),
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(`HTTP ${res.status}: ${text}`);
+  }
+  return (await res.json()) as DemoSession;
+}
+
+export function ingestBatchFile(ctx: OperatorHeaders, file: File): Promise<BatchIngestSummary> {
+  const form = new FormData();
+  form.append("file", file);
+  return apiFetch("/ingest/batch", ctx, {
+    method: "POST",
+    body: form,
+  });
+}
+
+export function bulkHealQuarantine(
+  ctx: OperatorHeaders,
+  payload: BulkHealRequest
+): Promise<BulkHealResponse> {
+  return apiFetch("/quarantine/bulk-heal", ctx, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchTenantConfig(
+  ctx: OperatorHeaders,
+  signal?: AbortSignal
+): Promise<TenantConfigRecord> {
+  return apiFetch("/tenant/config", ctx, undefined, signal);
+}
+
+export function updateTenantConfig(
+  ctx: OperatorHeaders,
+  payload: TenantConfigUpdate
+): Promise<TenantConfigRecord> {
+  return apiFetch("/tenant/config", ctx, {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchTenantApiKeys(
+  ctx: OperatorHeaders,
+  signal?: AbortSignal
+): Promise<TenantApiKeyRecord[]> {
+  return apiFetch("/tenant/api-keys", ctx, undefined, signal);
+}
+
+export function createTenantApiKey(
+  ctx: OperatorHeaders,
+  label: string,
+  role: OperatorRole
+): Promise<TenantApiKeyCreatedResponse> {
+  return apiFetch("/tenant/api-keys", ctx, {
+    method: "POST",
+    body: JSON.stringify({ label, role }),
+  });
+}
+
+export function revokeTenantApiKey(
+  ctx: OperatorHeaders,
+  keyId: number
+): Promise<TenantApiKeyRecord> {
+  return apiFetch(`/tenant/api-keys/${keyId}`, ctx, {
+    method: "DELETE",
   });
 }

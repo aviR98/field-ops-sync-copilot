@@ -1,0 +1,66 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: field_ops_prod_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-field_ops}
+      POSTGRES_USER: ${POSTGRES_USER:-fde_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-fde_pass_change_me}
+    volumes:
+      - field_ops_prod_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-fde_user} -d $${POSTGRES_DB:-field_ops}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: field_ops_prod_api
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-fde_user}:${POSTGRES_PASSWORD:-fde_pass_change_me}@db:5432/${POSTGRES_DB:-field_ops}
+      AUTH_MODE: ${AUTH_MODE:-jwt}
+      JWT_SECRET: ${JWT_SECRET:-replace-with-32-byte-random-secret-before-deploy}
+      DEMO_PASSCODE: ${DEMO_PASSCODE:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost,http://127.0.0.1}
+    command: ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+    expose:
+      - "8000"
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: /api
+    container_name: field_ops_prod_frontend
+    restart: unless-stopped
+    depends_on:
+      - api
+    ports:
+      - "${APP_PORT:-80}:80"
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: field_ops_prod_ollama
+    profiles: ["ollama"]
+    restart: unless-stopped
+    volumes:
+      - field_ops_ollama_models:/root/.ollama
+    ports:
+      - "11434:11434"
+
+volumes:
+  field_ops_prod_pgdata:
+  field_ops_ollama_models:

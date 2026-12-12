@@ -21,6 +21,9 @@ const LABEL_OVERRIDES: Record<string, string> = {
   closed: "Closed",
   open: "Open",
   half_open: "Half-Open",
+  heuristic: "Offline Heuristic",
+  ollama: "Ollama (Local LLM)",
+  openai: "OpenAI-Compatible",
 };
 
 export function formatStatusLabel(value: string): string {

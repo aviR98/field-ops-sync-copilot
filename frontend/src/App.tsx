@@ -1,5 +1,16 @@
-import { FormEvent, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ChangeEvent,
+  FormEvent,
+  ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import LoginGate from "./LoginGate.tsx";
+import {
+  DemoSession,
   ErpSyncJobRecord,
   ExtractedInsightRecord,
   HybridSearchHit,
@@ -7,7 +18,10 @@ import {
   OperatorRole,
   ProcessedEventRecord,
   QuarantinedEventRecord,
+  TenantApiKeyRecord,
   TenantMetrics,
+  bulkHealQuarantine,
+  createTenantApiKey,
   dispatchErpOutbox,
   extractEvent,
   fetchErpOutbox,
@@ -15,17 +29,37 @@ import {
   fetchMetrics,
   fetchQuarantine,
   fetchReviewQueue,
+  fetchTenantApiKeys,
+  fetchTenantConfig,
+  ingestBatchFile,
   ingestRawEvent,
-  mintDevToken,
   replayQuarantine,
+  revokeTenantApiKey,
   runHybridSearch,
   submitReviewDecision,
+  updateTenantConfig,
 } from "./api.ts";
 import { formatInr, formatStatusLabel, formatTimestamp } from "./formatters.ts";
 
-type ActiveTab = "telemetry" | "quarantine" | "review" | "erp";
+type ActiveTab = "telemetry" | "quarantine" | "review" | "erp" | "settings";
 
-const VALID_TABS: readonly ActiveTab[] = ["telemetry", "quarantine", "review", "erp"];
+const VALID_TABS: readonly ActiveTab[] = ["telemetry", "quarantine", "review", "erp", "settings"];
+const SESSION_STORAGE_KEY = "field_ops_demo_session";
+
+function loadStoredSession(): DemoSession | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as DemoSession;
+    if (parsed?.access_token && parsed?.user?.tenant_id && parsed?.user?.role) {
+      return parsed;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
 
 function readInitialTab(): ActiveTab {
   if (typeof window === "undefined") return "telemetry";
@@ -112,6 +146,22 @@ function NavIcon({ name }: { name: ActiveTab }) {
       </svg>
     );
   }
+  if (name === "settings") {
+    return (
+      <svg
+        width="16"
+        height="16"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        aria-hidden="true"
+      >
+        <circle cx="12" cy="12" r="3" />
+        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+      </svg>
+    );
+  }
   return (
     <svg
       width="16"
@@ -130,12 +180,14 @@ function NavIcon({ name }: { name: ActiveTab }) {
 }
 
 export default function App() {
+  const [session, setSession] = useState<DemoSession | null>(loadStoredSession);
   const [activeTab, setActiveTab] = useState<ActiveTab>(readInitialTab);
-  const [tenantInput, setTenantInput] = useState("default_tenant");
-  const [tenantId, setTenantId] = useState("default_tenant");
-  const [role, setRole] = useState<OperatorRole>("ops_manager");
-  const [bearerToken, setBearerToken] = useState("");
   const [isSyncing, setIsSyncing] = useState(false);
+
+  const tenantId = session?.user.tenant_id ?? "default_tenant";
+  const role: OperatorRole = session?.user.role ?? "ops_manager";
+  const bearerToken = session?.access_token ?? "";
+  const operatorEmail = session?.user.email ?? "";
 
   const [metrics, setMetrics] = useState<TenantMetrics | null>(null);
   const [events, setEvents] = useState<ProcessedEventRecord[]>([]);
@@ -150,25 +202,30 @@ export default function App() {
 
   const [quarantineItems, setQuarantineItems] = useState<QuarantinedEventRecord[]>([]);
   const [patchDrafts, setPatchDrafts] = useState<Record<number, string>>({});
+  const [healOldKey, setHealOldKey] = useState("warehouse_id");
+  const [healNewKey, setHealNewKey] = useState("site_code");
+  const [healDefaultKey, setHealDefaultKey] = useState("site_code");
+  const [healDefaultVal, setHealDefaultVal] = useState("BLR-WH-01");
 
   const [reviewItems, setReviewItems] = useState<ExtractedInsightRecord[]>([]);
   const [erpJobs, setErpJobs] = useState<ErpSyncJobRecord[]>([]);
+
+  const [cfgDisplayName, setCfgDisplayName] = useState("");
+  const [cfgConfidence, setCfgConfidence] = useState("0.85");
+  const [cfgThresholdInr, setCfgThresholdInr] = useState("50000");
+  const [cfgProvider, setCfgProvider] = useState<"heuristic" | "ollama" | "openai">("heuristic");
+  const [cfgWebhookUrl, setCfgWebhookUrl] = useState("");
+  const [apiKeys, setApiKeys] = useState<TenantApiKeyRecord[]>([]);
+  const [newKeyLabel, setNewKeyLabel] = useState("");
+  const [newKeyRole, setNewKeyRole] = useState<OperatorRole>("field_tech");
+  const [revealedRawKey, setRevealedRawKey] = useState<string | null>(null);
+
   const [banner, setBanner] = useState<{ kind: "info" | "error"; text: string } | null>(null);
 
   const [showIngestModal, setShowIngestModal] = useState(false);
   const [ingestDraft, setIngestDraft] = useState("");
 
   const activeAbortRef = useRef<AbortController | null>(null);
-
-  // Debounce tenant ID edits so typing doesn't trigger per-keystroke API storms.
-  useEffect(() => {
-    const trimmed = tenantInput.trim() || "default_tenant";
-    if (trimmed === tenantId) return;
-    const timer = window.setTimeout(() => {
-      setTenantId(trimmed);
-    }, 300);
-    return () => window.clearTimeout(timer);
-  }, [tenantInput, tenantId]);
 
   const insightByEventId = useMemo(() => {
     const map = new Map<number, ExtractedInsightRecord>();
@@ -204,6 +261,7 @@ export default function App() {
   // Fetch only /metrics + data needed for the currently visible tab (with AbortController).
   const refreshActiveView = useCallback(
     async (targetTab: ActiveTab = activeTab) => {
+      if (!session) return;
       activeAbortRef.current?.abort();
       const controller = new AbortController();
       activeAbortRef.current = controller;
@@ -244,13 +302,30 @@ export default function App() {
           ]);
           setMetrics(m);
           setReviewItems(rq.items);
-        } else {
+        } else if (targetTab === "erp") {
           const [m, erp] = await Promise.all([
             fetchMetrics(ctx, signal),
             fetchErpOutbox(ctx, signal),
           ]);
           setMetrics(m);
           setErpJobs(erp.items);
+        } else {
+          const m = await fetchMetrics(ctx, signal);
+          setMetrics(m);
+          if (role === "ops_manager" || role === "admin") {
+            const cfg = await fetchTenantConfig(ctx, signal);
+            setCfgDisplayName(cfg.display_name);
+            setCfgConfidence(String(cfg.auto_approve_confidence));
+            setCfgThresholdInr(String(cfg.financial_escalation_threshold_inr));
+            setCfgProvider(cfg.llm_provider);
+            setCfgWebhookUrl(cfg.erp_webhook_url ?? "");
+          }
+          if (role === "admin") {
+            const keys = await fetchTenantApiKeys(ctx, signal);
+            setApiKeys(keys);
+          } else {
+            setApiKeys([]);
+          }
         }
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") {
@@ -266,15 +341,16 @@ export default function App() {
         }
       }
     },
-    [activeTab, tenantId, role, bearerToken]
+    [session, activeTab, tenantId, role, bearerToken]
   );
 
   useEffect(() => {
+    if (!session) return;
     void refreshActiveView(activeTab);
     return () => {
       activeAbortRef.current?.abort();
     };
-  }, [refreshActiveView, activeTab]);
+  }, [session, refreshActiveView, activeTab]);
 
   const ctx: OperatorHeaders = { tenantId, role, bearerToken };
 
@@ -453,20 +529,148 @@ export default function App() {
     }
   }
 
-  async function handleMintJwt() {
+  function handleAuthenticated(nextSession: DemoSession) {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(nextSession));
+    }
+    setSelectedInsight(null);
+    setSearchHits(null);
+    setRevealedRawKey(null);
+    setBanner({
+      kind: "info",
+      text: `Signed in as ${nextSession.user.email} (${nextSession.user.tenant_id}).`,
+    });
+    setSession(nextSession);
+  }
+
+  function handleSignOut() {
+    activeAbortRef.current?.abort();
+    if (typeof window !== "undefined") {
+      window.localStorage.removeItem(SESSION_STORAGE_KEY);
+    }
+    setSelectedInsight(null);
+    setSearchHits(null);
+    setMetrics(null);
+    setEvents([]);
+    setAllInsights([]);
+    setQuarantineItems([]);
+    setReviewItems([]);
+    setErpJobs([]);
+    setApiKeys([]);
+    setPatchDrafts({});
+    setRevealedRawKey(null);
+    setBanner(null);
+    switchTab("telemetry");
+    setSession(null);
+  }
+
+  async function handleBatchUpload(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
     try {
-      const res = await mintDevToken(ctx);
-      setBearerToken(res.access_token);
+      const summary = await ingestBatchFile(ctx, file);
       setBanner({
         kind: "info",
-        text: `Signed JWT active for ${tenantId} (${formatStatusLabel(role)}).`,
+        text: `Batch upload complete: ${summary.total} rows (${summary.ingested} ingested, ${summary.duplicate_ignored} duplicate, ${summary.quarantined} quarantined, ${summary.conflicts} conflicts).`,
       });
+      await refreshActiveView();
     } catch (err) {
       setBanner({
         kind: "error",
-        text: err instanceof Error ? err.message : "Failed to mint dev JWT.",
+        text: err instanceof Error ? err.message : "Batch upload failed.",
       });
     }
+  }
+
+  async function handleBulkHeal() {
+    try {
+      const fieldRenames: Record<string, string> = {};
+      if (healOldKey.trim() && healNewKey.trim()) {
+        fieldRenames[healOldKey.trim()] = healNewKey.trim();
+      }
+      const defaultValues: Record<string, unknown> = { payload: {} };
+      if (healDefaultKey.trim() && healDefaultVal.trim()) {
+        defaultValues[healDefaultKey.trim()] = healDefaultVal.trim();
+      }
+      const summary = await bulkHealQuarantine(ctx, {
+        field_renames: fieldRenames,
+        default_values: defaultValues,
+      });
+      setBanner({
+        kind: "info",
+        text: `Bulk auto-heal: ${summary.replayed} of ${summary.matched} replayed (${summary.still_quarantined} still quarantined).`,
+      });
+      await refreshActiveView();
+    } catch (err) {
+      setBanner({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Bulk auto-heal failed.",
+      });
+    }
+  }
+
+  async function handleSaveTenantConfig(e: FormEvent) {
+    e.preventDefault();
+    try {
+      await updateTenantConfig(ctx, {
+        display_name: cfgDisplayName.trim() || tenantId,
+        auto_approve_confidence: Number(cfgConfidence),
+        financial_escalation_threshold_inr: Number(cfgThresholdInr),
+        llm_provider: cfgProvider,
+        erp_webhook_url: cfgWebhookUrl.trim() || null,
+      });
+      setBanner({
+        kind: "info",
+        text: `Workspace extraction policy saved for ${tenantId}.`,
+      });
+      await refreshActiveView();
+    } catch (err) {
+      setBanner({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Failed to save workspace config.",
+      });
+    }
+  }
+
+  async function handleCreateApiKey(e: FormEvent) {
+    e.preventDefault();
+    if (!newKeyLabel.trim()) return;
+    try {
+      const created = await createTenantApiKey(ctx, newKeyLabel.trim(), newKeyRole);
+      setRevealedRawKey(created.api_key);
+      setNewKeyLabel("");
+      setBanner({
+        kind: "info",
+        text: `API key '${created.record.label}' created. Copy it now—it will not be shown again.`,
+      });
+      await refreshActiveView();
+    } catch (err) {
+      setBanner({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Failed to create API key.",
+      });
+    }
+  }
+
+  async function handleRevokeApiKey(keyId: number) {
+    try {
+      await revokeTenantApiKey(ctx, keyId);
+      setBanner({
+        kind: "info",
+        text: `API key #${keyId} revoked.`,
+      });
+      await refreshActiveView();
+    } catch (err) {
+      setBanner({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Failed to revoke API key.",
+      });
+    }
+  }
+
+  if (!session) {
+    return <LoginGate onAuthenticated={handleAuthenticated} />;
   }
 
   return (
@@ -553,33 +757,39 @@ export default function App() {
             </span>
             <span className="nav-pill">{metrics?.erp_pending_total ?? 0}</span>
           </button>
+
+          <button
+            type="button"
+            className={`nav-item ${activeTab === "settings" ? "active" : ""}`}
+            onClick={() => switchTab("settings")}
+          >
+            <span className="nav-item-left">
+              <NavIcon name="settings" />
+              <span>Workspace &amp; API Keys</span>
+            </span>
+          </button>
         </nav>
 
         <div className="sidebar-context">
-          <label>
-            Tenant ID
-            <input
-              name="tenant_id"
-              spellCheck={false}
-              autoComplete="off"
-              value={tenantInput}
-              onChange={(e) => setTenantInput(e.target.value)}
-              aria-label="Tenant ID"
-            />
-          </label>
-          <label>
-            Operator Role
-            <select
-              name="operator_role"
-              value={role}
-              onChange={(e) => setRole(e.target.value as OperatorRole)}
-              aria-label="Operator Role"
+          <div className="session-pill-card">
+            <div className="metric-label" style={{ color: "#94a3b8" }}>
+              Active Workspace Session
+            </div>
+            <div className="session-meta-email">{operatorEmail}</div>
+            <div className="session-meta-sub">
+              Tenant: <span className="mono">{tenantId}</span>
+            </div>
+            <div className="session-meta-sub">
+              Role: <strong>{formatStatusLabel(role)}</strong>
+            </div>
+            <button
+              type="button"
+              style={{ marginTop: 6, width: "100%" }}
+              onClick={handleSignOut}
             >
-              <option value="field_tech">Field Technician</option>
-              <option value="ops_manager">Ops Manager</option>
-              <option value="admin">Admin</option>
-            </select>
-          </label>
+              Sign Out / Switch Workspace
+            </button>
+          </div>
         </div>
       </aside>
 
@@ -589,16 +799,23 @@ export default function App() {
             <h1 className="topbar-heading">Field Ops &amp; Legacy ERP Sync Copilot</h1>
             <span className="status-pill" aria-live="polite">
               <span className={`status-dot ${isSyncing ? "syncing" : ""}`} aria-hidden="true" />
-              {isSyncing ? "Syncing…" : "Live"}
+              {isSyncing ? "Syncing…" : "JWT Active"}
             </span>
           </div>
           <div className="topbar-actions">
             <button type="button" className="primary" onClick={() => openIngestModal("hitl")}>
               + Ingest Event
             </button>
-            <button type="button" onClick={() => void handleMintJwt()}>
-              {bearerToken ? "JWT Active" : "Use JWT"}
-            </button>
+            <label className="upload-label">
+              Upload CSV / JSONL
+              <input
+                type="file"
+                accept=".csv,.jsonl,.json,.txt"
+                className="sr-only-input"
+                aria-label="Upload CSV or JSONL batch"
+                onChange={(e) => void handleBatchUpload(e)}
+              />
+            </label>
             <button
               type="button"
               onClick={() => {
@@ -896,6 +1113,56 @@ export default function App() {
               <div className="panel-header">
                 <h2>Dead-Letter Quarantine Queue</h2>
               </div>
+
+              <div className="bulk-heal-bar" aria-label="Bulk Auto-Heal Rules">
+                <div className="metric-label">Bulk Auto-Heal Rule Bar</div>
+                <p className="subtitle" style={{ margin: "2px 0 8px" }}>
+                  Rename drifted legacy fields and inject safe defaults across all open
+                  quarantined events for <strong>{tenantId}</strong>.
+                </p>
+                <div className="bulk-heal-grid">
+                  <label className="field-group">
+                    <span>Legacy Field Name</span>
+                    <input
+                      aria-label="Bulk heal rename from"
+                      value={healOldKey}
+                      onChange={(e) => setHealOldKey(e.target.value)}
+                    />
+                  </label>
+                  <label className="field-group">
+                    <span>Target Schema Field</span>
+                    <input
+                      aria-label="Bulk heal rename to"
+                      value={healNewKey}
+                      onChange={(e) => setHealNewKey(e.target.value)}
+                    />
+                  </label>
+                  <label className="field-group">
+                    <span>Default Field</span>
+                    <input
+                      aria-label="Bulk heal default key"
+                      value={healDefaultKey}
+                      onChange={(e) => setHealDefaultKey(e.target.value)}
+                    />
+                  </label>
+                  <label className="field-group">
+                    <span>Default Value</span>
+                    <input
+                      aria-label="Bulk heal default value"
+                      value={healDefaultVal}
+                      onChange={(e) => setHealDefaultVal(e.target.value)}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={() => void handleBulkHeal()}
+                  >
+                    Run Bulk Auto-Heal
+                  </button>
+                </div>
+              </div>
+
               {quarantineItems.length === 0 ? (
                 <div className="empty-state">
                   No open quarantined payloads for tenant <strong>{tenantId}</strong>.
@@ -1069,6 +1336,184 @@ export default function App() {
                 </table>
               </div>
             </section>
+          )}
+
+          {activeTab === "settings" && (
+            <>
+              <section className="panel">
+                <div className="panel-header">
+                  <h2>Workspace Extraction Policy &amp; BYOM Routing</h2>
+                </div>
+                {role === "field_tech" ? (
+                  <div className="inline-alert info">
+                    Ops Manager or Admin role is required to view or modify tenant extraction rules.
+                  </div>
+                ) : (
+                  <form onSubmit={(e) => void handleSaveTenantConfig(e)}>
+                    <div className="settings-grid">
+                      <label className="field-group">
+                        <span>Workspace Display Name</span>
+                        <input
+                          aria-label="Workspace Display Name"
+                          value={cfgDisplayName}
+                          onChange={(e) => setCfgDisplayName(e.target.value)}
+                        />
+                      </label>
+                      <label className="field-group">
+                        <span>Auto-Approve Confidence Cutoff (0.0 – 1.0)</span>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          max="1"
+                          aria-label="Auto-Approve Confidence Cutoff"
+                          value={cfgConfidence}
+                          onChange={(e) => setCfgConfidence(e.target.value)}
+                        />
+                      </label>
+                      <label className="field-group">
+                        <span>Financial Escalation Threshold (INR)</span>
+                        <input
+                          type="number"
+                          min="0"
+                          aria-label="Financial Escalation Threshold (INR)"
+                          value={cfgThresholdInr}
+                          onChange={(e) => setCfgThresholdInr(e.target.value)}
+                        />
+                      </label>
+                      <label className="field-group">
+                        <span>LLM Provider</span>
+                        <select
+                          aria-label="LLM Provider"
+                          value={cfgProvider}
+                          onChange={(e) =>
+                            setCfgProvider(
+                              e.target.value as "heuristic" | "ollama" | "openai"
+                            )
+                          }
+                        >
+                          <option value="heuristic">Offline Heuristic (Zero Cost)</option>
+                          <option value="ollama">Ollama (Self-Hosted Local LLM)</option>
+                          <option value="openai">OpenAI-Compatible API</option>
+                        </select>
+                      </label>
+                      <label className="field-group">
+                        <span>Tenant ERP Webhook URL (optional)</span>
+                        <input
+                          type="url"
+                          placeholder="https://erp.internal.corp/work-orders"
+                          aria-label="Tenant ERP Webhook URL"
+                          value={cfgWebhookUrl}
+                          onChange={(e) => setCfgWebhookUrl(e.target.value)}
+                        />
+                      </label>
+                    </div>
+                    <div className="row-actions">
+                      <button type="submit" className="primary">
+                        Save Workspace Policy
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </section>
+
+              <section className="panel">
+                <div className="panel-header">
+                  <h2>Scoped Ingestion &amp; ERP API Keys</h2>
+                </div>
+                {role !== "admin" ? (
+                  <div className="inline-alert info">
+                    Admin role required to mint or revoke machine-to-machine{" "}
+                    <span className="mono">X-API-Key</span> credentials.
+                  </div>
+                ) : (
+                  <>
+                    <form
+                      className="search-row"
+                      style={{ marginBottom: 14 }}
+                      onSubmit={(e) => void handleCreateApiKey(e)}
+                    >
+                      <input
+                        placeholder="Key label (e.g. Zebra Scanner Fleet)"
+                        aria-label="New API key label"
+                        value={newKeyLabel}
+                        onChange={(e) => setNewKeyLabel(e.target.value)}
+                      />
+                      <select
+                        aria-label="New API key role"
+                        value={newKeyRole}
+                        onChange={(e) => setNewKeyRole(e.target.value as OperatorRole)}
+                      >
+                        <option value="field_tech">Field Technician</option>
+                        <option value="ops_manager">Ops Manager</option>
+                        <option value="admin">Admin</option>
+                      </select>
+                      <button type="submit" className="primary">
+                        Generate API Key
+                      </button>
+                    </form>
+
+                    {revealedRawKey && (
+                      <div className="inline-alert info">
+                        <strong>New API Key (copy once):</strong>{" "}
+                        <span className="mono">{revealedRawKey}</span>
+                      </div>
+                    )}
+
+                    <div className="table-wrap">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Label</th>
+                            <th>Prefix</th>
+                            <th>Role</th>
+                            <th>Status</th>
+                            <th>Created</th>
+                            <th>Action</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {apiKeys.length === 0 ? (
+                            <tr>
+                              <td colSpan={6}>
+                                <div className="empty-state">
+                                  No API keys provisioned for tenant <strong>{tenantId}</strong>.
+                                </div>
+                              </td>
+                            </tr>
+                          ) : (
+                            apiKeys.map((k) => (
+                              <tr key={k.id}>
+                                <td>{k.label}</td>
+                                <td className="mono">{k.key_prefix}…</td>
+                                <td>{formatStatusLabel(k.role)}</td>
+                                <td>
+                                  <span className={`badge ${k.is_active ? "ok" : "crit"}`}>
+                                    {k.is_active ? "Active" : "Revoked"}
+                                  </span>
+                                </td>
+                                <td className="mono">{formatTimestamp(k.created_at)}</td>
+                                <td>
+                                  {k.is_active && (
+                                    <button
+                                      type="button"
+                                      className="danger"
+                                      onClick={() => void handleRevokeApiKey(k.id)}
+                                    >
+                                      Revoke
+                                    </button>
+                                  )}
+                                </td>
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
+                )}
+              </section>
+            </>
           )}
         </main>
       </div>
