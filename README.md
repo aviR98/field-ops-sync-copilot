@@ -4,7 +4,7 @@
 ![FastAPI 0.115.6](https://img.shields.io/badge/FastAPI-0.115.6-009688?logo=fastapi&logoColor=white)
 ![PostgreSQL 16 / SQLite](https://img.shields.io/badge/PostgreSQL%2016%20%7C%20SQLite-SQLAlchemy%202.0-4169E1?logo=postgresql&logoColor=white)
 ![React 19 + TypeScript](https://img.shields.io/badge/React%2019%20%2B%20TypeScript-Vite%206-61DAFB?logo=react&logoColor=black)
-![CI: pytest + ruff](https://img.shields.io/badge/CI-pytest%20(18%2F18)%20%2B%20ruff-2ea44f)
+![CI: pytest + ruff](https://img.shields.io/badge/CI-pytest%20(19%2F19)%20%2B%20ruff-2ea44f)
 ![Golden Evals](https://img.shields.io/badge/Golden%20Evals-5%2F5%20Gates%20PASS-brightgreen)
 
 **Repository:** [`aviR98/field-ops-sync-copilot`](https://github.com/aviR98/field-ops-sync-copilot)
@@ -63,10 +63,10 @@ flowchart LR
 | Layer | Technologies & Standards |
 | --- | --- |
 | **Backend & API** | Python 3.12+, FastAPI (`0.115.6`), Uvicorn (`0.34.0`), Pydantic v2 (`2.10.4`), Single-line Structured JSON Logging (`JsonFormatter`), `CORSMiddleware` |
-| **Data & Persistence** | PostgreSQL 16 (`postgres:16-alpine` via Docker Compose), SQLite (zero-dependency local mode), SQLAlchemy 2.0 (`2.0.36`), `psycopg[binary]` (`3.2.3`), `python-dotenv` (`1.0.1`) |
+| **Data & Persistence** | PostgreSQL 16 (`postgres:16-alpine` via Docker Compose), SQLite (zero-dependency local mode), SQLAlchemy 2.0 (`2.0.36`), Alembic (`1.14.0`) migrations, `psycopg[binary]` (`3.2.3`), `python-dotenv` (`1.0.1`) |
 | **AI, Retrieval & Evals** | Pre-LLM Regex/Heuristic PII Redactor (`[REDACTED_PHONE]`, `[REDACTED_EMAIL]`, `[REDACTED_PERSON]`), OpenAI-compatible Structured Extractor + Zero-Cost Offline Deterministic Fallback, BM25 + 128-dim Cosine RRF Hybrid Search, Custom 50-Case Golden Evaluation Harness |
 | **Frontend Ops Console** | React `19.0.0`, TypeScript `5.7.2`, Vite `6.0.3`, Strict `tsc --noEmit` build (`frontend/`) |
-| **Quality, CI & Tooling** | `pytest` (`8.3.4`), `httpx` (`0.28.1`), `ruff` (`0.8.4`), `Faker` (`33.1.0`) 10,000-record stratified data generator, `Makefile`, [`AGENTS.md`](AGENTS.md) |
+| **Quality, CI & Tooling** | `pytest` (`8.3.4`), `httpx` (`0.28.1`), `ruff` (`0.8.4`), `Faker` (`33.1.0`), `Dockerfile` + `docker-compose.yml` full-stack containers, GitHub Actions CI, `Makefile`, [`AGENTS.md`](AGENTS.md) |
 
 ---
 
@@ -131,9 +131,10 @@ npm run dev   # starts Vite React UI on http://localhost:5173
 ### 3. Tests, Golden Evals & 10k Data Generator
 
 ```bash
-make check   # runs ./venv/bin/ruff check . and ./venv/bin/pytest -v (18/18 tests)
-make eval    # runs 50-case golden evaluation harness & enforces CI quality gates
-make seed    # generates 10,000 dirty enterprise records -> data/enterprise_events_10k.jsonl
+make check    # runs ./venv/bin/ruff check . and ./venv/bin/pytest -v (19/19 tests)
+make migrate  # applies Alembic migrations (alembic upgrade head)
+make eval     # runs 50-case golden evaluation harness & enforces CI quality gates
+make seed     # generates 10,000 dirty enterprise records -> data/enterprise_events_10k.jsonl
 ```
 
 ### 4. Core API Endpoints Reference
@@ -160,14 +161,30 @@ make seed    # generates 10,000 dirty enterprise records -> data/enterprise_even
 ```text
 .
 ├── .github/
-│   └── copilot-instructions.md      # Agentic coding standards (mirrored with AGENTS.md)
+│   ├── copilot-instructions.md      # Agentic coding standards (mirrored with AGENTS.md)
+│   └── workflows/
+│       └── ci.yml                   # GitHub Actions CI (ruff, pytest, Alembic, evals, Vite build)
+├── alembic/
+│   ├── env.py                       # Alembic environment (SQLite + PostgreSQL 16)
+│   ├── script.py.mako
+│   └── versions/
+│       └── 0001_initial_schema.py   # Initial migration for all 4 core tables & indexes
 ├── app/
 │   ├── __init__.py
 │   ├── db.py                        # SQLAlchemy engine, SessionLocal, get_db & init_db
-│   ├── main.py                      # FastAPI endpoints, CORS, JSON logging & lifespan
+│   ├── logging_config.py            # Structured single-line JSON logger
+│   ├── main.py                      # FastAPI app factory, CORS, routers & lifespan
 │   ├── models.py                    # ProcessedEvent, QuarantinedEvent, ExtractedInsight, AuditLog
+│   ├── schemas.py                   # Pydantic v2 boundary schemas & ORM serializers
 │   ├── security.py                  # X-Tenant-ID / X-Operator-Role RBAC & immutable audit logger
-│   ├── api/                         # Package namespace for modular route expansion
+│   ├── api/
+│   │   ├── __init__.py
+│   │   ├── audit.py                 # GET /audit-logs
+│   │   ├── extraction.py            # POST /events/{id}/extract, GET /review-queue, decision
+│   │   ├── ingest.py                # POST /ingest, GET /events, GET /events/export
+│   │   ├── quarantine.py            # GET /quarantine, POST /quarantine/{id}/replay
+│   │   ├── search.py                # GET /search (hybrid BM25 + semantic RRF)
+│   │   └── system.py                # GET /health, GET /metrics
 │   └── services/
 │       ├── extractor.py             # Grounded ExtractedWorkOrder extraction + span verifier
 │       ├── hybrid_search.py         # Tenant-isolated BM25 + 128-dim cosine RRF search
@@ -181,6 +198,7 @@ make seed    # generates 10,000 dirty enterprise records -> data/enterprise_even
 │   ├── latest_eval_report.md        # Markdown summary of CI quality gates
 │   └── run_evals.py                 # Evaluation runner enforcing pass/fail CI gates
 ├── frontend/
+│   ├── Dockerfile                   # Multi-stage Node 22 build + Nginx static server
 │   ├── index.html
 │   ├── package.json                 # React 19 + TypeScript + Vite 6
 │   └── src/
@@ -195,11 +213,15 @@ make seed    # generates 10,000 dirty enterprise records -> data/enterprise_even
 │   ├── test_evals.py                # Golden-dataset CI gate verification
 │   ├── test_extraction.py           # PII scrubbing, grounding & > ₹50k routing tests
 │   ├── test_hybrid_search.py        # RRF ranking, tenant isolation & RBAC audit log tests
-│   └── test_ingest.py               # Persistence, idempotency, quarantine, replay & /metrics tests
+│   ├── test_ingest.py               # Persistence, idempotency, quarantine, replay & /metrics tests
+│   └── test_migrations.py           # Alembic upgrade/downgrade lifecycle test
+├── .dockerignore
 ├── .env.example                     # Sample PostgreSQL 16 connection string
 ├── AGENTS.md                        # Repository engineering standards & Definition of Done
-├── Makefile                         # run, lint, test, seed, eval, check
-├── docker-compose.yml               # Local PostgreSQL 16 container
+├── Dockerfile                       # FastAPI + Alembic production container image
+├── Makefile                         # run, lint, test, migrate, seed, eval, check
+├── alembic.ini                      # Alembic migration configuration
+├── docker-compose.yml               # Full-stack Compose (Postgres 16 + FastAPI + React/Nginx)
 ├── pyproject.toml                   # Ruff & pytest configuration
 ├── requirements.txt                 # Pinned Python dependencies
 └── README.md

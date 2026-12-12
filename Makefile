@@ -1,4 +1,4 @@
-.PHONY: run lint test seed eval check
+.PHONY: run lint test seed eval migrate check
 
 run:
 	./venv/bin/uvicorn app.main:app --reload
@@ -14,5 +14,8 @@ seed:
 
 eval:
 	./venv/bin/python evals/run_evals.py
+
+migrate:
+	./venv/bin/alembic upgrade head
 
 check: lint test

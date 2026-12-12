@@ -1,0 +1,276 @@
+"""Pydantic v2 API boundary schemas and ORM-to-schema serializers."""
+
+from datetime import datetime, timezone
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+from app.models import AuditLog, ExtractedInsight, ProcessedEvent, QuarantinedEvent
+from app.services.hybrid_search import HybridSearchHit
+
+
+class HealthResponse(BaseModel):
+    """Response schema for service health checks."""
+
+    status: Literal["ok"]
+    service: str
+    timestamp: str
+
+
+class AuditEvent(BaseModel):
+    """Inbound field audit payload submitted by offline-capable mobile clients."""
+
+    idempotency_key: str = Field(
+        ...,
+        min_length=1,
+        description="Client-generated unique key used to deduplicate offline retries.",
+    )
+    device_id: str = Field(
+        ...,
+        min_length=1,
+        description="Identifier of the mobile device originating the audit event.",
+    )
+    site_code: str = Field(
+        ...,
+        min_length=1,
+        description="Target facility or job-site identifier.",
+    )
+    raw_notes: str = Field(
+        default="",
+        description="Unstructured technician notes captured during inspection.",
+    )
+    payload: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Arbitrary structured telemetry or form fields from the client.",
+    )
+
+
+class ProcessedEventRecord(BaseModel):
+    """Serialized representation of a persisted ProcessedEvent row."""
+
+    id: int
+    tenant_id: str
+    idempotency_key: str
+    device_id: str
+    site_code: str
+    raw_notes: str
+    payload: dict[str, Any]
+    ingested_at: str
+
+
+class IngestResponse(BaseModel):
+    """Response schema for valid or deduplicated event ingestion."""
+
+    status: Literal["ingested", "duplicate_ignored"]
+    idempotency_key: str
+    received_at: str
+    record: ProcessedEventRecord
+
+
+class QuarantineAcceptedResponse(BaseModel):
+    """Response schema when a schema-drifted event is routed to dead-letter quarantine."""
+
+    status: Literal["quarantined"]
+    quarantine_id: int
+    error_reason: str
+
+
+class EventsListResponse(BaseModel):
+    """Paginated response for processed events."""
+
+    items: list[ProcessedEventRecord]
+    total: int
+    limit: int
+    offset: int
+
+
+class QuarantinedEventRecord(BaseModel):
+    """Serialized representation of a QuarantinedEvent row."""
+
+    id: int
+    tenant_id: str
+    raw_payload: Any
+    error_reason: str
+    source_hint: str | None
+    status: Literal["quarantined", "replayed"]
+    created_at: str
+    replayed_at: str | None
+
+
+class QuarantineListResponse(BaseModel):
+    """Paginated response for quarantined dead-letter events."""
+
+    items: list[QuarantinedEventRecord]
+    total: int
+    limit: int
+    offset: int
+
+
+class ReplayResponse(BaseModel):
+    """Response schema after patching and replaying a quarantined event."""
+
+    status: Literal["replayed"]
+    quarantine_id: int
+    ingest_status: Literal["ingested", "duplicate_ignored"]
+    record: ProcessedEventRecord
+
+
+class ExtractedInsightRecord(BaseModel):
+    """Serialized representation of a PII-scrubbed ExtractedInsight row."""
+
+    id: int
+    event_id: int
+    tenant_id: str
+    redacted_notes: str
+    pii_redacted_count: int
+    structured_data: dict[str, Any]
+    confidence_score: float
+    review_status: Literal["auto_approved", "needs_review", "approved", "rejected"]
+    created_at: str
+    reviewed_at: str | None = None
+
+
+class ReviewQueueResponse(BaseModel):
+    """Paginated response for human-in-the-loop extracted insights queue."""
+
+    items: list[ExtractedInsightRecord]
+    total: int
+    limit: int
+    offset: int
+
+
+class ReviewDecisionRequest(BaseModel):
+    """Operator decision payload for approving or rejecting an extracted insight."""
+
+    decision: Literal["approved", "rejected"]
+    reviewer_note: str = Field(default="", max_length=500)
+
+
+class HybridSearchResponse(BaseModel):
+    """Response schema for tenant-isolated hybrid retrieval."""
+
+    query: str
+    tenant_id: str
+    total: int
+    hits: list[HybridSearchHit]
+
+
+class AuditLogRecord(BaseModel):
+    """Serialized immutable RBAC audit log record."""
+
+    id: int
+    tenant_id: str
+    actor_role: str
+    actor_id: str
+    action: str
+    resource_type: str
+    resource_id: str
+    details: dict[str, Any]
+    created_at: str
+
+
+class AuditLogListResponse(BaseModel):
+    """Paginated response for tenant-scoped RBAC audit logs."""
+
+    items: list[AuditLogRecord]
+    total: int
+    limit: int
+    offset: int
+
+
+class ExportEventsResponse(BaseModel):
+    """Tenant-scoped redacted events export payload."""
+
+    tenant_id: str
+    exported_count: int
+    items: list[ProcessedEventRecord]
+
+
+class TenantMetricsResponse(BaseModel):
+    """Real-time operational telemetry counts for a single tenant."""
+
+    tenant_id: str
+    processed_events_total: int
+    quarantined_open_total: int
+    quarantined_replayed_total: int
+    insights_total: int
+    insights_needs_review_total: int
+    insights_auto_approved_total: int
+    insights_approved_total: int
+    insights_rejected_total: int
+    total_pii_redacted: int
+
+
+def to_utc_iso(dt: datetime) -> str:
+    """Normalize naive or aware datetimes to UTC ISO-8601 strings."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc).isoformat()
+    return dt.astimezone(timezone.utc).isoformat()
+
+
+def serialize_processed(row: ProcessedEvent) -> ProcessedEventRecord:
+    """Convert a ProcessedEvent ORM row to its Pydantic response schema."""
+    return ProcessedEventRecord(
+        id=row.id,
+        tenant_id=row.tenant_id,
+        idempotency_key=row.idempotency_key,
+        device_id=row.device_id,
+        site_code=row.site_code,
+        raw_notes=row.raw_notes,
+        payload=row.payload,
+        ingested_at=to_utc_iso(row.ingested_at),
+    )
+
+
+def serialize_quarantined(row: QuarantinedEvent) -> QuarantinedEventRecord:
+    """Convert a QuarantinedEvent ORM row to its Pydantic response schema."""
+    normalized_status: Literal["quarantined", "replayed"] = (
+        "replayed" if row.status == "replayed" else "quarantined"
+    )
+    return QuarantinedEventRecord(
+        id=row.id,
+        tenant_id=row.tenant_id,
+        raw_payload=row.raw_payload,
+        error_reason=row.error_reason,
+        source_hint=row.source_hint,
+        status=normalized_status,
+        created_at=to_utc_iso(row.created_at),
+        replayed_at=to_utc_iso(row.replayed_at) if row.replayed_at is not None else None,
+    )
+
+
+def serialize_insight(row: ExtractedInsight) -> ExtractedInsightRecord:
+    """Convert an ExtractedInsight ORM row to its Pydantic response schema."""
+    valid_statuses: tuple[
+        Literal["auto_approved", "needs_review", "approved", "rejected"], ...
+    ] = ("auto_approved", "needs_review", "approved", "rejected")
+    normalized_status: Literal["auto_approved", "needs_review", "approved", "rejected"] = (
+        row.review_status if row.review_status in valid_statuses else "needs_review"  # type: ignore[assignment]
+    )
+    return ExtractedInsightRecord(
+        id=row.id,
+        event_id=row.event_id,
+        tenant_id=row.tenant_id,
+        redacted_notes=row.redacted_notes,
+        pii_redacted_count=row.pii_redacted_count,
+        structured_data=row.structured_data,
+        confidence_score=row.confidence_score,
+        review_status=normalized_status,
+        created_at=to_utc_iso(row.created_at),
+        reviewed_at=to_utc_iso(row.reviewed_at) if row.reviewed_at is not None else None,
+    )
+
+
+def serialize_audit_log(row: AuditLog) -> AuditLogRecord:
+    """Convert an AuditLog ORM row to its Pydantic response schema."""
+    return AuditLogRecord(
+        id=row.id,
+        tenant_id=row.tenant_id,
+        actor_role=row.actor_role,
+        actor_id=row.actor_id,
+        action=row.action,
+        resource_type=row.resource_type,
+        resource_id=row.resource_id,
+        details=row.details,
+        created_at=to_utc_iso(row.created_at),
+    )
