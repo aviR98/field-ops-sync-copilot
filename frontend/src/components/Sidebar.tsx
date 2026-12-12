@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Box,
   CheckSquare,
+  HelpCircle,
   Layers,
   LogOut,
   PanelLeftClose,
@@ -15,7 +16,7 @@ import { formatStatusLabel } from "../formatters.ts";
 import { cn } from "../lib/utils.ts";
 import { Badge } from "./ui/Badge.tsx";
 
-export type ActiveTab = "telemetry" | "quarantine" | "review" | "erp" | "settings";
+export type ActiveTab = "telemetry" | "quarantine" | "review" | "erp" | "settings" | "help";
 
 interface SidebarProps {
   activeTab: ActiveTab;
@@ -81,6 +82,11 @@ export function Sidebar({
       id: "settings",
       label: "Workspace & API Keys",
       icon: Settings,
+    },
+    {
+      id: "help",
+      label: "Help & Role Guide",
+      icon: HelpCircle,
     },
   ];
 

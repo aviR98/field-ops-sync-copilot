@@ -10,6 +10,7 @@ const TAB_TITLES: Record<ActiveTab, string> = {
   review: "HITL Review Queue",
   erp: "ERP Sync Outbox",
   settings: "Workspace & API Keys",
+  help: "Help & Role Guide",
 };
 
 interface TopbarProps {

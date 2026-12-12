@@ -41,6 +41,7 @@ import {
   updateTenantSchema,
 } from "./api.ts";
 import { ErpOutboxView } from "./components/ErpOutboxView.tsx";
+import { HelpView } from "./components/HelpView.tsx";
 import { IngestModal } from "./components/IngestModal.tsx";
 import { InsightDrawer } from "./components/InsightDrawer.tsx";
 import { QuarantineDrawer } from "./components/QuarantineDrawer.tsx";
@@ -53,7 +54,14 @@ import { Topbar } from "./components/Topbar.tsx";
 import { formatStatusLabel } from "./formatters.ts";
 import { cn } from "./lib/utils.ts";
 
-const VALID_TABS: readonly ActiveTab[] = ["telemetry", "quarantine", "review", "erp", "settings"];
+const VALID_TABS: readonly ActiveTab[] = [
+  "telemetry",
+  "quarantine",
+  "review",
+  "erp",
+  "settings",
+  "help",
+];
 const SESSION_STORAGE_KEY = "field_ops_demo_session";
 
 function loadStoredSession(): DemoSession | null {
@@ -270,6 +278,9 @@ export default function App() {
           ]);
           setMetrics(m);
           setErpJobs(erp.items);
+        } else if (targetTab === "help") {
+          const m = await fetchMetrics(ctx, signal);
+          setMetrics(m);
         } else {
           const [m, u, sc] = await Promise.all([
             fetchMetrics(ctx, signal),
@@ -899,6 +910,15 @@ export default function App() {
               onNewKeyRoleChange={setNewKeyRole}
               onCreateApiKey={(e) => void handleCreateApiKey(e)}
               onRevokeApiKey={(id) => void handleRevokeApiKey(id)}
+            />
+          )}
+
+          {activeTab === "help" && (
+            <HelpView
+              tenantId={tenantId}
+              role={role}
+              operatorEmail={operatorEmail}
+              onNavigateTab={switchTab}
             />
           )}
         </main>

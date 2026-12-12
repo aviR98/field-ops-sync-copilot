@@ -574,6 +574,14 @@ describe("Ops Control Plane E2E Flows", () => {
     await waitFor(() =>
       expect(screen.getByText("fops_live_secret_token_once")).toBeInTheDocument()
     );
+
+    // 6. Help & Role Guide renders active role permissions, pipeline stages, and RBAC matrix
+    await user.click(screen.getByRole("button", { name: /Help & Role Guide/i }));
+    await waitFor(() =>
+      expect(screen.getByText(/Admin \(Full Workspace Control\)/i)).toBeInTheDocument()
+    );
+    expect(screen.getByText(/How Field Ops & Legacy ERP Sync Copilot Works/i)).toBeInTheDocument();
+    expect(screen.getByText(/Complete Role & Permission Matrix/i)).toBeInTheDocument();
   });
 
   it("clears stale session and returns to LoginGate on HTTP 401", async () => {
