@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: field_ops_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: field_ops
+      POSTGRES_USER: fde_user
+      POSTGRES_PASSWORD: fde_pass
+    ports:
+      - "5432:5432"
+    volumes:
+      - field_ops_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fde_user -d field_ops"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  field_ops_pgdata:

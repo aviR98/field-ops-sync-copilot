@@ -1,0 +1,63 @@
+"""SQLAlchemy ORM models for processed field events and dead-letter quarantine."""
+
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy import JSON, DateTime, Integer, String, Text
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.db import Base
+
+
+def utc_now() -> datetime:
+    """Return a timezone-aware UTC datetime."""
+    return datetime.now(timezone.utc)
+
+
+class ProcessedEvent(Base):
+    """Durable record of a validated, deduplicated field-ops audit event."""
+
+    __tablename__ = "processed_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    idempotency_key: Mapped[str] = mapped_column(
+        String(255),
+        unique=True,
+        index=True,
+        nullable=False,
+    )
+    device_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    site_code: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    raw_notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    ingested_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+    )
+
+
+class QuarantinedEvent(Base):
+    """Dead-letter record for schema-drifted or malformed legacy ERP payloads."""
+
+    __tablename__ = "quarantined_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    raw_payload: Mapped[Any] = mapped_column(JSON, nullable=False)
+    error_reason: Mapped[str] = mapped_column(Text, nullable=False)
+    source_hint: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="quarantined",
+        index=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+    )
+    replayed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )

@@ -1,0 +1,460 @@
+"""Core FastAPI application, PostgreSQL persistence, and dead-letter quarantine API."""
+
+import json
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from typing import Any, Literal
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, ValidationError
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.db import get_db, init_db
+from app.models import ProcessedEvent, QuarantinedEvent, utc_now
+
+
+class JsonFormatter(logging.Formatter):
+    """Format log records as single-line structured JSON."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        """Serialize a log record into a JSON string."""
+        payload: dict[str, Any] = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        event_data = getattr(record, "event_data", None)
+        if isinstance(event_data, dict):
+            payload.update(event_data)
+        return json.dumps(payload, default=str)
+
+
+def _configure_logger() -> logging.Logger:
+    """Create a structured JSON logger for ingestion and quarantine events."""
+    configured_logger = logging.getLogger("field_ops_sync_copilot")
+    if not configured_logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(JsonFormatter())
+        configured_logger.addHandler(handler)
+    configured_logger.setLevel(logging.INFO)
+    configured_logger.propagate = False
+    return configured_logger
+
+
+logger = _configure_logger()
+
+
+class HealthResponse(BaseModel):
+    """Response schema for service health checks."""
+
+    status: Literal["ok"]
+    service: str
+    timestamp: str
+
+
+class AuditEvent(BaseModel):
+    """Inbound field audit payload submitted by offline-capable mobile clients."""
+
+    idempotency_key: str = Field(
+        ...,
+        min_length=1,
+        description="Client-generated unique key used to deduplicate offline retries.",
+    )
+    device_id: str = Field(
+        ...,
+        min_length=1,
+        description="Identifier of the mobile device originating the audit event.",
+    )
+    site_code: str = Field(
+        ...,
+        min_length=1,
+        description="Target facility or job-site identifier.",
+    )
+    raw_notes: str = Field(
+        default="",
+        description="Unstructured technician notes captured during inspection.",
+    )
+    payload: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Arbitrary structured telemetry or form fields from the client.",
+    )
+
+
+class ProcessedEventRecord(BaseModel):
+    """Serialized representation of a persisted ProcessedEvent row."""
+
+    id: int
+    idempotency_key: str
+    device_id: str
+    site_code: str
+    raw_notes: str
+    payload: dict[str, Any]
+    ingested_at: str
+
+
+class IngestResponse(BaseModel):
+    """Response schema for valid or deduplicated event ingestion."""
+
+    status: Literal["ingested", "duplicate_ignored"]
+    idempotency_key: str
+    received_at: str
+    record: ProcessedEventRecord
+
+
+class QuarantineAcceptedResponse(BaseModel):
+    """Response schema when a schema-drifted event is routed to dead-letter quarantine."""
+
+    status: Literal["quarantined"]
+    quarantine_id: int
+    error_reason: str
+
+
+class EventsListResponse(BaseModel):
+    """Paginated response for processed events."""
+
+    items: list[ProcessedEventRecord]
+    total: int
+    limit: int
+    offset: int
+
+
+class QuarantinedEventRecord(BaseModel):
+    """Serialized representation of a QuarantinedEvent row."""
+
+    id: int
+    raw_payload: Any
+    error_reason: str
+    source_hint: str | None
+    status: Literal["quarantined", "replayed"]
+    created_at: str
+    replayed_at: str | None
+
+
+class QuarantineListResponse(BaseModel):
+    """Paginated response for quarantined dead-letter events."""
+
+    items: list[QuarantinedEventRecord]
+    total: int
+    limit: int
+    offset: int
+
+
+class ReplayResponse(BaseModel):
+    """Response schema after patching and replaying a quarantined event."""
+
+    status: Literal["replayed"]
+    quarantine_id: int
+    ingest_status: Literal["ingested", "duplicate_ignored"]
+    record: ProcessedEventRecord
+
+
+@asynccontextmanager
+async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
+    """Initialize database tables on startup unless tests override get_db."""
+    if get_db not in fastapi_app.dependency_overrides:
+        init_db()
+    yield
+
+
+app = FastAPI(
+    title="Field Ops & Legacy ERP Sync Copilot",
+    description="Idempotent field-ops ingestion, AI extraction, and legacy ERP sync engine",
+    version="0.2.0",
+    lifespan=lifespan,
+)
+
+
+def _to_utc_iso(dt: datetime) -> str:
+    """Normalize naive or aware datetimes to UTC ISO-8601 strings."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc).isoformat()
+    return dt.astimezone(timezone.utc).isoformat()
+
+
+def _serialize_processed(row: ProcessedEvent) -> ProcessedEventRecord:
+    """Convert a ProcessedEvent ORM row to its Pydantic response schema."""
+    return ProcessedEventRecord(
+        id=row.id,
+        idempotency_key=row.idempotency_key,
+        device_id=row.device_id,
+        site_code=row.site_code,
+        raw_notes=row.raw_notes,
+        payload=row.payload,
+        ingested_at=_to_utc_iso(row.ingested_at),
+    )
+
+
+def _serialize_quarantined(row: QuarantinedEvent) -> QuarantinedEventRecord:
+    """Convert a QuarantinedEvent ORM row to its Pydantic response schema."""
+    normalized_status: Literal["quarantined", "replayed"] = (
+        "replayed" if row.status == "replayed" else "quarantined"
+    )
+    return QuarantinedEventRecord(
+        id=row.id,
+        raw_payload=row.raw_payload,
+        error_reason=row.error_reason,
+        source_hint=row.source_hint,
+        status=normalized_status,
+        created_at=_to_utc_iso(row.created_at),
+        replayed_at=_to_utc_iso(row.replayed_at) if row.replayed_at is not None else None,
+    )
+
+
+def _format_validation_error(exc: ValidationError) -> str:
+    """Format Pydantic validation errors into a concise human-readable reason."""
+    parts = []
+    for err in exc.errors():
+        loc = ".".join(str(segment) for segment in err.get("loc", ())) or "body"
+        parts.append(f"{loc}: {err.get('msg', 'validation failed')}")
+    return "; ".join(parts)
+
+
+def _extract_source_hint(raw_body: Any) -> str | None:
+    """Extract a best-effort source identifier from unvalidated JSON payloads."""
+    if not isinstance(raw_body, dict):
+        return None
+    for key in ("site_code", "device_id", "idempotency_key"):
+        val = raw_body.get(key)
+        if isinstance(val, str) and val.strip():
+            return f"{key}={val.strip()[:200]}"
+    return None
+
+
+def _persist_audit_event(
+    db: Session,
+    event: AuditEvent,
+) -> tuple[Literal["ingested", "duplicate_ignored"], ProcessedEvent]:
+    """Insert a new ProcessedEvent or return the existing row on duplicate idempotency_key."""
+    existing = db.scalar(
+        select(ProcessedEvent).where(ProcessedEvent.idempotency_key == event.idempotency_key)
+    )
+    if existing is not None:
+        return "duplicate_ignored", existing
+
+    record = ProcessedEvent(
+        idempotency_key=event.idempotency_key,
+        device_id=event.device_id,
+        site_code=event.site_code,
+        raw_notes=event.raw_notes,
+        payload=event.payload,
+        ingested_at=utc_now(),
+    )
+    db.add(record)
+    try:
+        db.commit()
+        db.refresh(record)
+        return "ingested", record
+    except IntegrityError:
+        db.rollback()
+        concurrent = db.scalar(
+            select(ProcessedEvent).where(ProcessedEvent.idempotency_key == event.idempotency_key)
+        )
+        if concurrent is None:
+            raise
+        return "duplicate_ignored", concurrent
+
+
+async def _parse_json_body(request: Request) -> Any:
+    """Parse raw request JSON or raise HTTP 422 on malformed syntax."""
+    try:
+        return await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid JSON payload: {exc}") from exc
+
+
+@app.get("/health", response_model=HealthResponse, tags=["system"])
+async def health_check() -> HealthResponse:
+    """Return service liveness metadata and current UTC timestamp."""
+    return HealthResponse(
+        status="ok",
+        service="field-ops-sync-copilot",
+        timestamp=utc_now().isoformat(),
+    )
+
+
+@app.post(
+    "/ingest",
+    response_model=IngestResponse,
+    responses={202: {"model": QuarantineAcceptedResponse}},
+    tags=["ingestion"],
+)
+async def ingest_audit_event(
+    request: Request,
+    db: Session = Depends(get_db),
+) -> IngestResponse | JSONResponse:
+    """Ingest valid audit events once and quarantine schema-drifted payloads."""
+    raw_body = await _parse_json_body(request)
+
+    try:
+        event = AuditEvent.model_validate(raw_body)
+    except ValidationError as exc:
+        error_reason = _format_validation_error(exc)
+        quarantined = QuarantinedEvent(
+            raw_payload=raw_body,
+            error_reason=error_reason,
+            source_hint=_extract_source_hint(raw_body),
+            status="quarantined",
+            created_at=utc_now(),
+        )
+        db.add(quarantined)
+        db.commit()
+        db.refresh(quarantined)
+        logger.warning(
+            "Schema-drifted audit event quarantined",
+            extra={
+                "event_data": {
+                    "quarantine_id": quarantined.id,
+                    "source_hint": quarantined.source_hint,
+                    "status": "quarantined",
+                }
+            },
+        )
+        body = QuarantineAcceptedResponse(
+            status="quarantined",
+            quarantine_id=quarantined.id,
+            error_reason=error_reason,
+        )
+        return JSONResponse(status_code=202, content=body.model_dump())
+
+    status, row = _persist_audit_event(db, event)
+    serialized = _serialize_processed(row)
+    log_message = (
+        "Duplicate audit event ignored" if status == "duplicate_ignored" else "Audit event ingested"
+    )
+    logger.info(
+        log_message,
+        extra={
+            "event_data": {
+                "idempotency_key": event.idempotency_key,
+                "site_code": event.site_code,
+                "device_id": event.device_id,
+                "status": status,
+            }
+        },
+    )
+    return IngestResponse(
+        status=status,
+        idempotency_key=row.idempotency_key,
+        received_at=serialized.ingested_at,
+        record=serialized,
+    )
+
+
+@app.get("/events", response_model=EventsListResponse, tags=["ingestion"])
+def list_processed_events(
+    site_code: str | None = Query(default=None, description="Optional site_code filter."),
+    limit: int = Query(default=50, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+) -> EventsListResponse:
+    """Return paginated processed events ordered from newest to oldest."""
+    base_stmt = select(ProcessedEvent)
+    count_stmt = select(func.count(ProcessedEvent.id))
+
+    if site_code is not None:
+        base_stmt = base_stmt.where(ProcessedEvent.site_code == site_code)
+        count_stmt = count_stmt.where(ProcessedEvent.site_code == site_code)
+
+    total = int(db.scalar(count_stmt) or 0)
+    rows = db.scalars(
+        base_stmt.order_by(ProcessedEvent.ingested_at.desc(), ProcessedEvent.id.desc())
+        .offset(offset)
+        .limit(limit)
+    ).all()
+
+    return EventsListResponse(
+        items=[_serialize_processed(row) for row in rows],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.get("/quarantine", response_model=QuarantineListResponse, tags=["quarantine"])
+def list_quarantined_events(
+    status: Literal["quarantined", "replayed"] | None = Query(
+        default=None,
+        description="Optional filter by quarantine lifecycle status.",
+    ),
+    limit: int = Query(default=50, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+) -> QuarantineListResponse:
+    """Return paginated dead-letter records for inspection and replay."""
+    base_stmt = select(QuarantinedEvent)
+    count_stmt = select(func.count(QuarantinedEvent.id))
+
+    if status is not None:
+        base_stmt = base_stmt.where(QuarantinedEvent.status == status)
+        count_stmt = count_stmt.where(QuarantinedEvent.status == status)
+
+    total = int(db.scalar(count_stmt) or 0)
+    rows = db.scalars(
+        base_stmt.order_by(QuarantinedEvent.created_at.desc(), QuarantinedEvent.id.desc())
+        .offset(offset)
+        .limit(limit)
+    ).all()
+
+    return QuarantineListResponse(
+        items=[_serialize_quarantined(row) for row in rows],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.post(
+    "/quarantine/{quarantine_id}/replay",
+    response_model=ReplayResponse,
+    tags=["quarantine"],
+)
+async def replay_quarantined_event(
+    quarantine_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> ReplayResponse:
+    """Validate a patched payload for a quarantined event and commit it to processed_events."""
+    quarantined = db.get(QuarantinedEvent, quarantine_id)
+    if quarantined is None:
+        raise HTTPException(status_code=404, detail=f"Quarantined event {quarantine_id} not found")
+    if quarantined.status == "replayed":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Quarantined event {quarantine_id} has already been replayed",
+        )
+
+    patched_body = await _parse_json_body(request)
+    try:
+        event = AuditEvent.model_validate(patched_body)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=_format_validation_error(exc)) from exc
+
+    ingest_status, processed_row = _persist_audit_event(db, event)
+    quarantined.status = "replayed"
+    quarantined.replayed_at = utc_now()
+    db.commit()
+    db.refresh(quarantined)
+
+    logger.info(
+        "Quarantined event replayed",
+        extra={
+            "event_data": {
+                "quarantine_id": quarantined.id,
+                "idempotency_key": processed_row.idempotency_key,
+                "ingest_status": ingest_status,
+                "status": "replayed",
+            }
+        },
+    )
+    return ReplayResponse(
+        status="replayed",
+        quarantine_id=quarantined.id,
+        ingest_status=ingest_status,
+        record=_serialize_processed(processed_row),
+    )
