@@ -2,12 +2,14 @@
 
 import json
 import logging
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import func, select
@@ -231,6 +233,21 @@ class ExportEventsResponse(BaseModel):
     items: list[ProcessedEventRecord]
 
 
+class TenantMetricsResponse(BaseModel):
+    """Real-time operational telemetry counts for a single tenant."""
+
+    tenant_id: str
+    processed_events_total: int
+    quarantined_open_total: int
+    quarantined_replayed_total: int
+    insights_total: int
+    insights_needs_review_total: int
+    insights_auto_approved_total: int
+    insights_approved_total: int
+    insights_rejected_total: int
+    total_pii_redacted: int
+
+
 @asynccontextmanager
 async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
     """Initialize database tables on startup unless tests override get_db."""
@@ -242,8 +259,17 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(
     title="Field Ops & Legacy ERP Sync Copilot",
     description="Idempotent ingestion, dead-letter quarantine, PII-safe AI extraction, hybrid RAG",
-    version="0.3.0",
+    version="0.4.0",
     lifespan=lifespan,
+)
+
+_raw_cors = os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[origin.strip() for origin in _raw_cors.split(",") if origin.strip()],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 
@@ -403,6 +429,98 @@ async def health_check() -> HealthResponse:
         status="ok",
         service="field-ops-sync-copilot",
         timestamp=utc_now().isoformat(),
+    )
+
+
+@app.get("/metrics", response_model=TenantMetricsResponse, tags=["system"])
+def get_tenant_metrics(
+    context: OperatorContext = Depends(get_operator_context),
+    db: Session = Depends(get_db),
+) -> TenantMetricsResponse:
+    """Return real-time ingestion, quarantine, and HITL extraction metrics for a tenant."""
+    tid = context.tenant_id
+    processed_total = int(
+        db.scalar(select(func.count(ProcessedEvent.id)).where(ProcessedEvent.tenant_id == tid))
+        or 0
+    )
+    q_open = int(
+        db.scalar(
+            select(func.count(QuarantinedEvent.id)).where(
+                QuarantinedEvent.tenant_id == tid,
+                QuarantinedEvent.status == "quarantined",
+            )
+        )
+        or 0
+    )
+    q_replayed = int(
+        db.scalar(
+            select(func.count(QuarantinedEvent.id)).where(
+                QuarantinedEvent.tenant_id == tid,
+                QuarantinedEvent.status == "replayed",
+            )
+        )
+        or 0
+    )
+    insights_total = int(
+        db.scalar(select(func.count(ExtractedInsight.id)).where(ExtractedInsight.tenant_id == tid))
+        or 0
+    )
+    needs_review = int(
+        db.scalar(
+            select(func.count(ExtractedInsight.id)).where(
+                ExtractedInsight.tenant_id == tid,
+                ExtractedInsight.review_status == "needs_review",
+            )
+        )
+        or 0
+    )
+    auto_approved = int(
+        db.scalar(
+            select(func.count(ExtractedInsight.id)).where(
+                ExtractedInsight.tenant_id == tid,
+                ExtractedInsight.review_status == "auto_approved",
+            )
+        )
+        or 0
+    )
+    approved = int(
+        db.scalar(
+            select(func.count(ExtractedInsight.id)).where(
+                ExtractedInsight.tenant_id == tid,
+                ExtractedInsight.review_status == "approved",
+            )
+        )
+        or 0
+    )
+    rejected = int(
+        db.scalar(
+            select(func.count(ExtractedInsight.id)).where(
+                ExtractedInsight.tenant_id == tid,
+                ExtractedInsight.review_status == "rejected",
+            )
+        )
+        or 0
+    )
+    total_pii = int(
+        db.scalar(
+            select(func.coalesce(func.sum(ExtractedInsight.pii_redacted_count), 0)).where(
+                ExtractedInsight.tenant_id == tid
+            )
+        )
+        or 0
+    )
+
+    return TenantMetricsResponse(
+        tenant_id=tid,
+        processed_events_total=processed_total,
+        quarantined_open_total=q_open,
+        quarantined_replayed_total=q_replayed,
+        insights_total=insights_total,
+        insights_needs_review_total=needs_review,
+        insights_auto_approved_total=auto_approved,
+        insights_approved_total=approved,
+        insights_rejected_total=rejected,
+        total_pii_redacted=total_pii,
     )
 
 

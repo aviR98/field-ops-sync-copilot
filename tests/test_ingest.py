@@ -205,3 +205,28 @@ def test_replay_missing_quarantine_id_returns_404(client: TestClient) -> None:
         },
     )
     assert resp.status_code == 404
+
+
+def test_metrics_returns_tenant_telemetry_counts(client: TestClient) -> None:
+    """GET /metrics aggregates processed, quarantined, and extracted counts per tenant."""
+    client.post(
+        "/ingest",
+        json={
+            "idempotency_key": "evt-metrics-1",
+            "device_id": "zebra-01",
+            "site_code": "BLR-WH-01",
+            "raw_notes": "URGENT shortage SKU-10001 worth ₹60,000; contact raj@ops.in.",
+            "payload": {"sku": "SKU-10001"},
+        },
+    )
+    client.post("/events/1/extract")
+    client.post("/ingest", json={"device_id": "legacy-bad"})
+
+    resp = client.get("/metrics")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["tenant_id"] == "default_tenant"
+    assert body["processed_events_total"] == 1
+    assert body["quarantined_open_total"] == 1
+    assert body["insights_needs_review_total"] == 1
+    assert body["total_pii_redacted"] >= 1

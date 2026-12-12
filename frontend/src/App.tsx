@@ -1,0 +1,419 @@
+import { FormEvent, ReactNode, useCallback, useEffect, useState } from "react";
+import {
+  ExtractedInsightRecord,
+  HybridSearchHit,
+  OperatorHeaders,
+  OperatorRole,
+  ProcessedEventRecord,
+  QuarantinedEventRecord,
+  TenantMetrics,
+  extractEvent,
+  fetchEvents,
+  fetchMetrics,
+  fetchQuarantine,
+  fetchReviewQueue,
+  replayQuarantine,
+  runHybridSearch,
+  submitReviewDecision,
+} from "./api.ts";
+
+type ActiveTab = "telemetry" | "quarantine" | "review";
+
+function renderHighlightedEvidence(text: string, spans: string[]): ReactNode {
+  const validSpans = spans.filter((s) => s.length > 0 && text.includes(s));
+  if (validSpans.length === 0) {
+    return text;
+  }
+  const primary = validSpans[0];
+  const idx = text.indexOf(primary);
+  if (idx === -1) {
+    return text;
+  }
+  return (
+    <>
+      {text.slice(0, idx)}
+      <mark className="evidence-highlight">{primary}</mark>
+      {text.slice(idx + primary.length)}
+    </>
+  );
+}
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<ActiveTab>("telemetry");
+  const [tenantId, setTenantId] = useState("default_tenant");
+  const [role, setRole] = useState<OperatorRole>("ops_manager");
+
+  const [metrics, setMetrics] = useState<TenantMetrics | null>(null);
+  const [events, setEvents] = useState<ProcessedEventRecord[]>([]);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchHits, setSearchHits] = useState<HybridSearchHit[] | null>(null);
+
+  const [quarantineItems, setQuarantineItems] = useState<QuarantinedEventRecord[]>([]);
+  const [patchDrafts, setPatchDrafts] = useState<Record<number, string>>({});
+
+  const [reviewItems, setReviewItems] = useState<ExtractedInsightRecord[]>([]);
+  const [banner, setBanner] = useState<{ kind: "info" | "error"; text: string } | null>(null);
+
+  const ctx: OperatorHeaders = { tenantId, role };
+
+  const refreshAll = useCallback(async () => {
+    try {
+      setBanner(null);
+      const [m, ev, q, rq] = await Promise.all([
+        fetchMetrics(ctx),
+        fetchEvents(ctx),
+        fetchQuarantine(ctx),
+        fetchReviewQueue(ctx, "needs_review"),
+      ]);
+      setMetrics(m);
+      setEvents(ev.items);
+      setQuarantineItems(q.items);
+      setReviewItems(rq.items);
+      setPatchDrafts((prev) => {
+        const next = { ...prev };
+        for (const item of q.items) {
+          if (!(item.id in next)) {
+            next[item.id] = JSON.stringify(item.raw_payload, null, 2);
+          }
+        }
+        return next;
+      });
+    } catch (err) {
+      setBanner({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Failed to load control plane data.",
+      });
+    }
+  }, [tenantId, role]);
+
+  useEffect(() => {
+    void refreshAll();
+  }, [refreshAll]);
+
+  async function handleSearch(e: FormEvent) {
+    e.preventDefault();
+    if (!searchQuery.trim()) {
+      setSearchHits(null);
+      return;
+    }
+    try {
+      setBanner(null);
+      const res = await runHybridSearch(ctx, searchQuery.trim());
+      setSearchHits(res.hits);
+    } catch (err) {
+      setBanner({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Search failed.",
+      });
+    }
+  }
+
+  async function handleExtract(eventId: number) {
+    try {
+      const insight = await extractEvent(ctx, eventId);
+      setBanner({
+        kind: "info",
+        text: `Extracted event #${eventId} -> status=${insight.review_status} (confidence ${insight.confidence_score.toFixed(2)})`,
+      });
+      await refreshAll();
+    } catch (err) {
+      setBanner({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Extraction failed.",
+      });
+    }
+  }
+
+  async function handleReplay(quarantineId: number) {
+    try {
+      const parsed = JSON.parse(patchDrafts[quarantineId] ?? "{}");
+      await replayQuarantine(ctx, quarantineId, parsed);
+      setBanner({
+        kind: "info",
+        text: `Quarantine #${quarantineId} patched and replayed into processed_events.`,
+      });
+      await refreshAll();
+    } catch (err) {
+      setBanner({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Replay failed.",
+      });
+    }
+  }
+
+  async function handleDecision(insightId: number, decision: "approved" | "rejected") {
+    try {
+      await submitReviewDecision(ctx, insightId, decision, `Reviewed via Ops Console (${role})`);
+      setBanner({
+        kind: "info",
+        text: `Insight #${insightId} marked ${decision}.`,
+      });
+      await refreshAll();
+    } catch (err) {
+      setBanner({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Decision failed.",
+      });
+    }
+  }
+
+  return (
+    <div className="shell">
+      <header className="topbar">
+        <div>
+          <h1>Field Ops &amp; Legacy ERP Sync Copilot</h1>
+          <p className="subtitle">
+            Idempotent Ingestion · Dead-Letter Quarantine · PII-Safe HITL Control Plane
+          </p>
+        </div>
+        <div className="controls">
+          <label>
+            Tenant
+            <input
+              value={tenantId}
+              onChange={(e) => setTenantId(e.target.value)}
+              aria-label="Tenant ID"
+            />
+          </label>
+          <label>
+            Role
+            <select
+              value={role}
+              onChange={(e) => setRole(e.target.value as OperatorRole)}
+              aria-label="Operator Role"
+            >
+              <option value="field_tech">field_tech</option>
+              <option value="ops_manager">ops_manager</option>
+              <option value="admin">admin</option>
+            </select>
+          </label>
+          <button className="secondary" type="button" onClick={() => void refreshAll()}>
+            Refresh
+          </button>
+        </div>
+      </header>
+
+      <nav className="tabs">
+        <button
+          type="button"
+          className={`tab ${activeTab === "telemetry" ? "active" : ""}`}
+          onClick={() => setActiveTab("telemetry")}
+        >
+          Live Telemetry &amp; Hybrid Search
+        </button>
+        <button
+          type="button"
+          className={`tab ${activeTab === "quarantine" ? "active" : ""}`}
+          onClick={() => setActiveTab("quarantine")}
+        >
+          Dead-Letter Quarantine ({metrics?.quarantined_open_total ?? 0})
+        </button>
+        <button
+          type="button"
+          className={`tab ${activeTab === "review" ? "active" : ""}`}
+          onClick={() => setActiveTab("review")}
+        >
+          HITL Review Queue ({metrics?.insights_needs_review_total ?? 0})
+        </button>
+      </nav>
+
+      {banner && <div className={`banner ${banner.kind}`}>{banner.text}</div>}
+
+      {activeTab === "telemetry" && (
+        <>
+          <section className="metrics-grid">
+            <div className="card">
+              <div className="metric-label">Processed Events</div>
+              <div className="metric-value">{metrics?.processed_events_total ?? 0}</div>
+            </div>
+            <div className="card">
+              <div className="metric-label">Open Quarantine</div>
+              <div className="metric-value">{metrics?.quarantined_open_total ?? 0}</div>
+            </div>
+            <div className="card">
+              <div className="metric-label">Needs HITL Review</div>
+              <div className="metric-value">{metrics?.insights_needs_review_total ?? 0}</div>
+            </div>
+            <div className="card">
+              <div className="metric-label">PII Entities Scrubbed</div>
+              <div className="metric-value">{metrics?.total_pii_redacted ?? 0}</div>
+            </div>
+          </section>
+
+          <section className="panel">
+            <h2>Hybrid Search (BM25 Lexical + Semantic RRF)</h2>
+            <form className="search-row" onSubmit={(e) => void handleSearch(e)}>
+              <input
+                placeholder="Search SKU-90210, BLR-WH-01, or 'refrigeration malfunction'..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+              <button type="submit">Search</button>
+              {searchHits !== null && (
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => {
+                    setSearchQuery("");
+                    setSearchHits(null);
+                  }}
+                >
+                  Clear
+                </button>
+              )}
+            </form>
+            {searchHits !== null && (
+              <table>
+                <thead>
+                  <tr>
+                    <th>Event</th>
+                    <th>Site</th>
+                    <th>Scores (Lex / Sem / RRF)</th>
+                    <th>Redacted Snippet</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {searchHits.length === 0 ? (
+                    <tr>
+                      <td colSpan={4}>No matching events for this tenant.</td>
+                    </tr>
+                  ) : (
+                    searchHits.map((hit) => (
+                      <tr key={hit.event_id}>
+                        <td>#{hit.event_id}</td>
+                        <td>{hit.site_code}</td>
+                        <td>
+                          {hit.lexical_score.toFixed(2)} / {hit.semantic_score.toFixed(2)} /{" "}
+                          <strong>{hit.rrf_score.toFixed(4)}</strong>
+                        </td>
+                        <td>{hit.redacted_snippet}</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            )}
+          </section>
+
+          <section className="panel">
+            <h2>Recent Processed Events</h2>
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Site</th>
+                  <th>Device</th>
+                  <th>Idempotency Key</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {events.map((ev) => (
+                  <tr key={ev.id}>
+                    <td>#{ev.id}</td>
+                    <td>{ev.site_code}</td>
+                    <td>{ev.device_id}</td>
+                    <td>{ev.idempotency_key}</td>
+                    <td>
+                      <button
+                        type="button"
+                        className="secondary"
+                        onClick={() => void handleExtract(ev.id)}
+                      >
+                        Extract Insight
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </section>
+        </>
+      )}
+
+      {activeTab === "quarantine" && (
+        <section className="panel">
+          <h2>Dead-Letter Quarantine Queue</h2>
+          {quarantineItems.length === 0 ? (
+            <p>No open quarantined payloads for tenant {tenantId}.</p>
+          ) : (
+            quarantineItems.map((item) => (
+              <div key={item.id} className="card" style={{ marginBottom: 12 }}>
+                <div>
+                  <strong>Quarantine #{item.id}</strong>{" "}
+                  <span className="badge warn">{item.status}</span>
+                </div>
+                <p className="subtitle">Reason: {item.error_reason}</p>
+                <textarea
+                  className="json-editor"
+                  value={patchDrafts[item.id] ?? ""}
+                  onChange={(e) =>
+                    setPatchDrafts((prev) => ({ ...prev, [item.id]: e.target.value }))
+                  }
+                />
+                <div className="row-actions">
+                  <button type="button" onClick={() => void handleReplay(item.id)}>
+                    Patch &amp; Replay
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+        </section>
+      )}
+
+      {activeTab === "review" && (
+        <section className="panel">
+          <h2>Human-in-the-Loop (HITL) Review Queue</h2>
+          {reviewItems.length === 0 ? (
+            <p>No insights awaiting review for tenant {tenantId}.</p>
+          ) : (
+            reviewItems.map((insight) => (
+              <div key={insight.id} className="card" style={{ marginBottom: 12 }}>
+                <div className="row-actions" style={{ justifyContent: "space-between", marginTop: 0 }}>
+                  <div>
+                    <strong>
+                      Insight #{insight.id} (Event #{insight.event_id})
+                    </strong>{" "}
+                    <span className="badge crit">{insight.structured_data.urgency}</span>{" "}
+                    <span className="badge warn">
+                      Confidence: {(insight.confidence_score * 100).toFixed(0)}%
+                    </span>
+                  </div>
+                  <span className="badge">{insight.structured_data.incident_category}</span>
+                </div>
+                <p style={{ margin: "10px 0" }}>
+                  {renderHighlightedEvidence(
+                    insight.redacted_notes,
+                    insight.structured_data.evidence_spans ?? []
+                  )}
+                </p>
+                <div className="subtitle">
+                  SKUs: {insight.structured_data.sku_codes?.join(", ") || "None"} · Est. Impact: ₹
+                  {insight.structured_data.estimated_financial_impact_inr ?? 0} · PII Scrubbed:{" "}
+                  {insight.pii_redacted_count}
+                </div>
+                <div className="row-actions">
+                  <button
+                    type="button"
+                    className="success"
+                    onClick={() => void handleDecision(insight.id, "approved")}
+                  >
+                    Approve
+                  </button>
+                  <button
+                    type="button"
+                    className="danger"
+                    onClick={() => void handleDecision(insight.id, "rejected")}
+                  >
+                    Reject
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+        </section>
+      )}
+    </div>
+  );
+}
