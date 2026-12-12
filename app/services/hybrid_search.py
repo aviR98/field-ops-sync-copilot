@@ -7,7 +7,7 @@ from collections import Counter
 from typing import Any
 
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.models import ExtractedInsight, ProcessedEvent
@@ -250,7 +250,7 @@ def _postgres_hybrid_search(
         lex_stmt = lex_stmt.where(ProcessedEvent.site_code == site_code)
         sem_stmt = sem_stmt.where(ProcessedEvent.site_code == site_code)
 
-    lex_rows = db.execute(lex_stmt.order_by(text("lex_score DESC")).limit(candidate_k)).all()
+    lex_rows = db.execute(lex_stmt.order_by(lex_expr.desc()).limit(candidate_k)).all()
     sem_rows = db.execute(
         sem_stmt.order_by(ProcessedEvent.embedding.cosine_distance(query_vec)).limit(candidate_k)
     ).all()

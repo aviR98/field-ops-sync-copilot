@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 from pgvector.sqlalchemy import Vector
+from sqlalchemy import select
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -190,6 +191,15 @@ def test_embedding_persisted_and_dialect_selects_pgvector_on_postgres(
     vec_type = EmbeddingVector(128)
     assert isinstance(vec_type.load_dialect_impl(postgresql.dialect()), Vector)
     assert not isinstance(vec_type.load_dialect_impl(sqlite.dialect()), Vector)
+
+    # Verify Postgres cosine_distance SQL compiles cleanly via pgvector comparator (no CAST).
+    pg_sql = str(
+        select(ProcessedEvent.id)
+        .order_by(ProcessedEvent.embedding.cosine_distance([0.1] * 128))
+        .compile(dialect=postgresql.dialect())
+    )
+    assert "<=>" in pg_sql
+    assert "CAST" not in pg_sql
 
     resp = client.post(
         "/ingest",
