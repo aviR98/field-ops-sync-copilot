@@ -31,6 +31,7 @@ describe("Ops Control Plane E2E Flows", () => {
       reviewed_at: null,
     };
 
+    let extracted = false;
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       const method = init?.method ?? "GET";
@@ -79,6 +80,7 @@ describe("Ops Control Plane E2E Flows", () => {
         );
       }
       if (url.includes("/events/10/extract") && method === "POST") {
+        extracted = true;
         return Promise.resolve(new Response(JSON.stringify(sampleInsight), { status: 200 }));
       }
       if (url.includes("/search?")) {
@@ -133,7 +135,13 @@ describe("Ops Control Plane E2E Flows", () => {
       }
       if (url.includes("status=all")) {
         return Promise.resolve(
-          new Response(JSON.stringify({ items: [], total: 0 }), { status: 200 })
+          new Response(
+            JSON.stringify({
+              items: extracted ? [sampleInsight] : [],
+              total: extracted ? 1 : 0,
+            }),
+            { status: 200 }
+          )
         );
       }
       if (url.includes("/review-queue?")) {
@@ -462,6 +470,7 @@ describe("Ops Control Plane E2E Flows", () => {
     await waitFor(() => expect(screen.getByText(/Freeze SKU bin\./i)).toBeInTheDocument());
     expect(screen.getAllByText("Needs Review").length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText("Inventory Shrinkage")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Close drawer" }));
 
     // Quick Ingest Modal opens & sends preset event
     await user.click(screen.getByRole("button", { name: /\+ Ingest Event/i }));
@@ -485,13 +494,14 @@ describe("Ops Control Plane E2E Flows", () => {
     await user.click(screen.getByRole("button", { name: "Search" }));
     await waitFor(() => expect(screen.getByText("0.0328")).toBeInTheDocument());
 
-    // 2. Dead-letter quarantine: Bulk Auto-Heal + individual Patch & Replay
+    // 2. Dead-letter quarantine: Bulk Auto-Heal + slide-over QuarantineDrawer Patch & Replay
     await user.click(screen.getByRole("button", { name: /Dead-Letter Quarantine/i }));
     await user.click(screen.getByRole("button", { name: /Run Bulk Auto-Heal/i }));
     await waitFor(() =>
       expect(screen.getByText(/Bulk auto-heal: 1 of 1 replayed/i)).toBeInTheDocument()
     );
 
+    await user.click(screen.getByRole("button", { name: /Inspect & Patch/i }));
     const editor = screen.getByLabelText("Quarantine JSON 7");
     fireEvent.change(editor, {
       target: {
@@ -511,7 +521,7 @@ describe("Ops Control Plane E2E Flows", () => {
     await user.click(screen.getByRole("button", { name: /HITL Review Queue/i }));
     const marks = screen.getAllByText("shortage SKU-90210").filter((el) => el.tagName === "MARK");
     expect(marks.length).toBeGreaterThanOrEqual(1);
-    await user.click(screen.getByRole("button", { name: "Approve" }));
+    await user.click(screen.getByRole("button", { name: /Approve & Queue ERP Sync/i }));
     await waitFor(() => expect(screen.getByText(/Insight #3 marked Approved/i)).toBeInTheDocument());
 
     // 4. ERP Sync Outbox dispatch

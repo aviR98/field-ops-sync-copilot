@@ -1,5 +1,8 @@
+import { ArrowRight, Building2, KeyRound, Layers, ShieldCheck, Wrench } from "lucide-react";
 import { FormEvent, useState } from "react";
 import { DemoSession, OperatorRole, demoLogin, passwordLogin } from "./api.ts";
+import { Badge } from "./components/ui/Badge.tsx";
+import { Button } from "./components/ui/Button.tsx";
 
 interface LoginGateProps {
   onAuthenticated: (session: DemoSession) => void;
@@ -12,6 +15,9 @@ interface DemoPreset {
   email: string;
   tenantId: string;
   role: OperatorRole;
+  badgeLabel: string;
+  badgeTone: "emerald" | "indigo" | "neutral";
+  icon: typeof ShieldCheck;
 }
 
 const DEMO_PRESETS: readonly DemoPreset[] = [
@@ -22,14 +28,20 @@ const DEMO_PRESETS: readonly DemoPreset[] = [
     email: "ops.blr@fieldops.demo",
     tenantId: "default_tenant",
     role: "ops_manager",
+    badgeLabel: "Ops Manager",
+    badgeTone: "emerald",
+    icon: Building2,
   },
   {
     id: "west-admin",
     title: "Admin — Cold-Chain West (coldchain_west)",
-    subtitle: "Full admin rights: configure AI rules, Ollama routing, and API keys.",
+    subtitle: "Full admin rights: configure AI rules, Ollama routing, sinks, and API keys.",
     email: "admin.west@coldchain.demo",
     tenantId: "coldchain_west",
     role: "admin",
+    badgeLabel: "Admin",
+    badgeTone: "indigo",
+    icon: ShieldCheck,
   },
   {
     id: "field-tech",
@@ -38,6 +50,9 @@ const DEMO_PRESETS: readonly DemoPreset[] = [
     email: "tech01@fieldops.demo",
     tenantId: "default_tenant",
     role: "field_tech",
+    badgeLabel: "Field Tech",
+    badgeTone: "neutral",
+    icon: Wrench,
   },
 ];
 
@@ -91,58 +106,75 @@ export default function LoginGate({ onAuthenticated }: LoginGateProps) {
   }
 
   return (
-    <div className="login-shell">
-      <div className="login-card">
-        <div className="login-brand">
-          <div className="brand-mark" aria-hidden="true">
-            <svg
-              width="18"
-              height="18"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2.4"
-            >
-              <path d="M12 2L2 7l10 5 10-5-10-5z" />
-              <path d="M2 17l10 5 10-5" />
-              <path d="M2 12l10 5 10-5" />
-            </svg>
+    <div className="bg-dot-grid flex min-h-screen items-center justify-center p-4 sm:p-6">
+      <div className="w-full max-w-2xl rounded-xl border border-zinc-200/90 bg-white p-6 shadow-sm sm:p-8">
+        <div className="flex items-start justify-between gap-4 border-b border-zinc-200/80 pb-5">
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-zinc-900 text-white">
+              <Layers className="h-4 w-4" strokeWidth={1.75} />
+            </div>
+            <div>
+              <h1 className="text-base font-semibold tracking-tight text-zinc-900">
+                Field Ops &amp; Legacy ERP Sync Copilot
+              </h1>
+              <p className="text-xs text-zinc-500">
+                Multi-Tenant Operations Control Plane · HS256 / OIDC Workspace Authentication
+              </p>
+            </div>
           </div>
-          <div>
-            <h1 className="login-title">Field Ops &amp; Legacy ERP Sync Copilot</h1>
-            <p className="subtitle" style={{ margin: "2px 0 0" }}>
-              Multi-Tenant Operations Control Plane · Sign in with HS256 Workspace JWT
-            </p>
-          </div>
+          <Badge tone="emerald">v1 Control Plane</Badge>
         </div>
 
-        <section aria-label="Quick Demo Presets" style={{ marginTop: 20 }}>
-          <div className="metric-label" style={{ marginBottom: 8 }}>
+        <section aria-label="Quick Demo Presets" className="mt-5">
+          <div className="mb-2.5 text-[11px] font-medium uppercase tracking-wider text-zinc-500">
             1-Click Demo Workspaces
           </div>
-          <div className="preset-list">
-            {DEMO_PRESETS.map((preset) => (
-              <button
-                key={preset.id}
-                type="button"
-                className="preset-btn"
-                disabled={submitting}
-                onClick={() => void signIn(preset.email, preset.tenantId, preset.role, passcode)}
-              >
-                <span className="preset-btn-title">{preset.title}</span>
-                <span className="preset-btn-sub">{preset.subtitle}</span>
-              </button>
-            ))}
+          <div className="grid gap-2">
+            {DEMO_PRESETS.map((preset) => {
+              const Icon = preset.icon;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  disabled={submitting}
+                  onClick={() =>
+                    void signIn(preset.email, preset.tenantId, preset.role, passcode)
+                  }
+                  className="group flex w-full items-center justify-between gap-3 rounded-lg border border-zinc-200/80 bg-zinc-50/60 px-3.5 py-2.5 text-left transition-all hover:border-zinc-400 hover:bg-white cursor-pointer disabled:opacity-60"
+                >
+                  <div className="flex min-w-0 items-start gap-3">
+                    <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-zinc-200 bg-white text-zinc-700">
+                      <Icon className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[13px] font-medium text-zinc-900">
+                          {preset.title}
+                        </span>
+                        <Badge tone={preset.badgeTone}>{preset.badgeLabel}</Badge>
+                      </div>
+                      <p className="mt-0.5 text-xs text-zinc-500">{preset.subtitle}</p>
+                    </div>
+                  </div>
+                  <ArrowRight
+                    className="h-4 w-4 shrink-0 text-zinc-400 transition-transform group-hover:translate-x-0.5 group-hover:text-zinc-800"
+                    strokeWidth={1.5}
+                  />
+                </button>
+              );
+            })}
           </div>
         </section>
 
-        <div className="login-divider">
+        <div className="my-5 flex items-center gap-3 text-[11px] uppercase tracking-wider text-zinc-400">
+          <div className="h-px flex-1 bg-zinc-200/80" />
           <span>or custom workspace session</span>
+          <div className="h-px flex-1 bg-zinc-200/80" />
         </div>
 
-        <form className="login-form" onSubmit={(e) => void handleSubmit(e)}>
-          <div className="login-grid">
-            <label className="field-group">
+        <form className="space-y-4" onSubmit={(e) => void handleSubmit(e)}>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <label className="block space-y-1 text-xs font-medium text-zinc-700">
               <span>Operator Email</span>
               <input
                 type="email"
@@ -150,9 +182,10 @@ export default function LoginGate({ onAuthenticated }: LoginGateProps) {
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
+                className="h-8 w-full rounded-md border border-zinc-200/90 bg-white px-2.5 text-[13px] text-zinc-900 outline-none focus:border-zinc-900"
               />
             </label>
-            <label className="field-group">
+            <label className="block space-y-1 text-xs font-medium text-zinc-700">
               <span>Tenant ID</span>
               <input
                 type="text"
@@ -161,21 +194,23 @@ export default function LoginGate({ onAuthenticated }: LoginGateProps) {
                 spellCheck={false}
                 value={tenantId}
                 onChange={(e) => setTenantId(e.target.value)}
+                className="h-8 w-full rounded-md border border-zinc-200/90 bg-white px-2.5 font-mono text-[13px] text-zinc-900 outline-none focus:border-zinc-900"
               />
             </label>
-            <label className="field-group">
+            <label className="block space-y-1 text-xs font-medium text-zinc-700">
               <span>Role</span>
               <select
                 name="role"
                 value={role}
                 onChange={(e) => setRole(e.target.value as OperatorRole)}
+                className="h-8 w-full rounded-md border border-zinc-200/90 bg-white px-2.5 text-[13px] text-zinc-900 outline-none focus:border-zinc-900"
               >
                 <option value="ops_manager">Ops Manager</option>
                 <option value="admin">Admin</option>
                 <option value="field_tech">Field Technician</option>
               </select>
             </label>
-            <label className="field-group">
+            <label className="block space-y-1 text-xs font-medium text-zinc-700">
               <span>Operator Password (production login)</span>
               <input
                 type="password"
@@ -183,29 +218,37 @@ export default function LoginGate({ onAuthenticated }: LoginGateProps) {
                 placeholder="Leave blank for Demo Mode"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
+                className="h-8 w-full rounded-md border border-zinc-200/90 bg-white px-2.5 text-[13px] text-zinc-900 outline-none focus:border-zinc-900"
               />
             </label>
-            <label className="field-group">
-              <span>Demo Passcode (when required)</span>
+            <label className="block space-y-1 text-xs font-medium text-zinc-700 sm:col-span-2">
+              <span className="inline-flex items-center gap-1">
+                <KeyRound className="h-3 w-3 text-zinc-400" strokeWidth={1.5} />
+                Demo Passcode (when required)
+              </span>
               <input
                 type="password"
                 name="demo_passcode"
                 placeholder="Required in JWT demo mode"
                 value={passcode}
                 onChange={(e) => setPasscode(e.target.value)}
+                className="h-8 w-full rounded-md border border-zinc-200/90 bg-white px-2.5 text-[13px] text-zinc-900 outline-none focus:border-zinc-900"
               />
             </label>
           </div>
 
           {errorText && (
-            <div className="inline-alert error" role="alert">
+            <div
+              role="alert"
+              className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700"
+            >
               {errorText}
             </div>
           )}
 
-          <button type="submit" className="primary" style={{ width: "100%" }} disabled={submitting}>
+          <Button type="submit" variant="primary" className="w-full h-9" disabled={submitting}>
             {submitting ? "Signing in…" : "Sign In to Control Plane"}
-          </button>
+          </Button>
         </form>
       </div>
     </div>
