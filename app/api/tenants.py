@@ -1,0 +1,169 @@
+"""Self-serve tenant extraction rules, BYOM LLM routing, and scoped API key endpoints."""
+
+import secrets
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.db import get_db
+from app.models import TenantApiKey, TenantConfig, utc_now
+from app.schemas import (
+    TenantApiKeyCreatedResponse,
+    TenantApiKeyCreateRequest,
+    TenantApiKeyRecord,
+    TenantConfigRecord,
+    TenantConfigUpdate,
+    serialize_api_key,
+    serialize_tenant_config,
+)
+from app.security import OperatorContext, hash_api_key, record_audit_log, require_roles
+
+router = APIRouter(prefix="/tenant", tags=["tenant"])
+
+
+def get_or_default_tenant_config(db: Session, tenant_id: str) -> TenantConfig:
+    """Fetch persisted TenantConfig or return an unsaved default configuration."""
+    row = db.get(TenantConfig, tenant_id)
+    if row is not None:
+        return row
+    return TenantConfig(
+        tenant_id=tenant_id,
+        display_name=tenant_id,
+        auto_approve_confidence=0.85,
+        financial_escalation_threshold_inr=50000.0,
+        llm_provider="heuristic",
+        erp_webhook_url=None,
+        updated_at=utc_now(),
+    )
+
+
+@router.get("/config", response_model=TenantConfigRecord)
+def read_tenant_config(
+    context: OperatorContext = Depends(require_roles("ops_manager", "admin")),
+    db: Session = Depends(get_db),
+) -> TenantConfigRecord:
+    """Return active AI thresholds, LLM provider, and ERP webhook settings for the tenant."""
+    return serialize_tenant_config(get_or_default_tenant_config(db, context.tenant_id))
+
+
+@router.put("/config", response_model=TenantConfigRecord)
+def update_tenant_config(
+    payload: TenantConfigUpdate,
+    context: OperatorContext = Depends(require_roles("ops_manager", "admin")),
+    db: Session = Depends(get_db),
+) -> TenantConfigRecord:
+    """Upsert per-tenant extraction thresholds, LLM provider, and ERP webhook settings."""
+    row = db.get(TenantConfig, context.tenant_id)
+    if row is None:
+        row = TenantConfig(
+            tenant_id=context.tenant_id,
+            display_name=payload.display_name or context.tenant_id,
+            auto_approve_confidence=payload.auto_approve_confidence,
+            financial_escalation_threshold_inr=payload.financial_escalation_threshold_inr,
+            llm_provider=payload.llm_provider,
+            erp_webhook_url=payload.erp_webhook_url,
+            updated_at=utc_now(),
+        )
+        db.add(row)
+    else:
+        if payload.display_name is not None:
+            row.display_name = payload.display_name
+        row.auto_approve_confidence = payload.auto_approve_confidence
+        row.financial_escalation_threshold_inr = payload.financial_escalation_threshold_inr
+        row.llm_provider = payload.llm_provider
+        row.erp_webhook_url = payload.erp_webhook_url
+        row.updated_at = utc_now()
+
+    record_audit_log(
+        db=db,
+        context=context,
+        action="tenant_config_update",
+        resource_type="tenant_configs",
+        resource_id=context.tenant_id,
+        details={
+            "auto_approve_confidence": row.auto_approve_confidence,
+            "financial_escalation_threshold_inr": row.financial_escalation_threshold_inr,
+            "llm_provider": row.llm_provider,
+        },
+    )
+    db.commit()
+    db.refresh(row)
+    return serialize_tenant_config(row)
+
+
+@router.get("/api-keys", response_model=list[TenantApiKeyRecord])
+def list_tenant_api_keys(
+    context: OperatorContext = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+) -> list[TenantApiKeyRecord]:
+    """List scoped machine-to-machine API keys for the active tenant."""
+    rows = db.scalars(
+        select(TenantApiKey)
+        .where(TenantApiKey.tenant_id == context.tenant_id)
+        .order_by(TenantApiKey.created_at.desc(), TenantApiKey.id.desc())
+    ).all()
+    return [serialize_api_key(row) for row in rows]
+
+
+@router.post("/api-keys", response_model=TenantApiKeyCreatedResponse)
+def create_tenant_api_key(
+    payload: TenantApiKeyCreateRequest,
+    context: OperatorContext = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+) -> TenantApiKeyCreatedResponse:
+    """Create a scoped fops_live_* API key and return its plaintext value once."""
+    raw_key = f"fops_live_{secrets.token_urlsafe(24)}"
+    row = TenantApiKey(
+        tenant_id=context.tenant_id,
+        key_prefix=raw_key[:16],
+        key_hash=hash_api_key(raw_key),
+        label=payload.label.strip(),
+        role=payload.role,
+        is_active=True,
+        created_at=utc_now(),
+    )
+    db.add(row)
+    db.flush()
+
+    record_audit_log(
+        db=db,
+        context=context,
+        action="api_key_created",
+        resource_type="tenant_api_keys",
+        resource_id=row.id,
+        details={"label": row.label, "role": row.role, "key_prefix": row.key_prefix},
+    )
+    db.commit()
+    db.refresh(row)
+    return TenantApiKeyCreatedResponse(api_key=raw_key, record=serialize_api_key(row))
+
+
+@router.delete("/api-keys/{key_id}", response_model=TenantApiKeyRecord)
+def revoke_tenant_api_key(
+    key_id: int,
+    context: OperatorContext = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+) -> TenantApiKeyRecord:
+    """Revoke an existing API key belonging to the caller's tenant."""
+    row = db.scalar(
+        select(TenantApiKey).where(
+            TenantApiKey.id == key_id,
+            TenantApiKey.tenant_id == context.tenant_id,
+        )
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"API key {key_id} not found")
+
+    row.is_active = False
+    record_audit_log(
+        db=db,
+        context=context,
+        action="api_key_revoked",
+        resource_type="tenant_api_keys",
+        resource_id=row.id,
+        details={"key_prefix": row.key_prefix},
+    )
+    db.commit()
+    db.refresh(row)
+    return serialize_api_key(row)

@@ -364,9 +364,39 @@ def _llm_extract(redacted_text: str, api_key: str) -> ExtractedWorkOrder:
     return ExtractedWorkOrder.model_validate_json(content)
 
 
+def _ollama_extract(redacted_text: str) -> ExtractedWorkOrder:
+    """Call a local/self-hosted Ollama /api/generate endpoint with JSON schema guidance."""
+    base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
+    model = os.getenv("OLLAMA_MODEL", "llama3.2")
+    schema_hint = json.dumps(ExtractedWorkOrder.model_json_schema())
+    prompt = (
+        "You extract structured ERP work orders from redacted field-ops notes. "
+        "Return ONLY valid JSON matching this schema. "
+        "Every entry in evidence_spans MUST be an exact verbatim substring of the input text.\n"
+        f"Schema: {schema_hint}\n"
+        f"Notes: {redacted_text}"
+    )
+    response = httpx.post(
+        f"{base_url}/api/generate",
+        json={
+            "model": model,
+            "prompt": prompt,
+            "stream": False,
+            "format": "json",
+            "options": {"temperature": 0},
+        },
+        timeout=30.0,
+    )
+    response.raise_for_status()
+    content = response.json()["response"]
+    return ExtractedWorkOrder.model_validate_json(content)
+
+
 def verify_grounding(
     work_order: ExtractedWorkOrder,
     redacted_text: str,
+    confidence_threshold: float = AUTO_APPROVE_CONFIDENCE_THRESHOLD,
+    financial_threshold_inr: float = HIGH_VALUE_THRESHOLD_INR,
 ) -> ExtractedWorkOrder:
     """Verify every evidence_span appears verbatim in redacted_text; downgrade if ungrounded."""
     spans = work_order.evidence_spans
@@ -375,17 +405,16 @@ def verify_grounding(
     )
 
     confidence = work_order.confidence_score
-    requires_review = work_order.requires_human_review
     impact = work_order.estimated_financial_impact_inr
 
     if has_ungrounded:
         confidence = min(confidence, 0.65)
-        requires_review = True
 
-    if confidence < AUTO_APPROVE_CONFIDENCE_THRESHOLD or (
-        impact is not None and impact > HIGH_VALUE_THRESHOLD_INR
-    ):
-        requires_review = True
+    requires_review = (
+        has_ungrounded
+        or confidence < confidence_threshold
+        or (impact is not None and impact > financial_threshold_inr)
+    )
 
     return work_order.model_copy(
         update={
@@ -398,10 +427,22 @@ def verify_grounding(
 def extract_work_order(
     redacted_text: str,
     payload: dict[str, Any] | None = None,
+    confidence_threshold: float = AUTO_APPROVE_CONFIDENCE_THRESHOLD,
+    financial_threshold_inr: float = HIGH_VALUE_THRESHOLD_INR,
+    llm_provider: str | None = None,
 ) -> ExtractedWorkOrder:
     """Extract and ground-verify a structured work order from PII-scrubbed notes."""
+    provider = (llm_provider or os.getenv("LLM_PROVIDER", "")).strip().lower()
     api_key = os.getenv("LLM_API_KEY", "").strip()
-    if api_key:
+
+    if provider == "ollama":
+        try:
+            candidate = _ollama_extract(redacted_text)
+        except Exception:
+            candidate = _heuristic_extract(redacted_text, payload)
+    elif provider == "heuristic":
+        candidate = _heuristic_extract(redacted_text, payload)
+    elif api_key and provider in ("", "openai"):
         try:
             candidate = _llm_extract(redacted_text, api_key)
         except Exception:
@@ -409,4 +450,9 @@ def extract_work_order(
     else:
         candidate = _heuristic_extract(redacted_text, payload)
 
-    return verify_grounding(candidate, redacted_text)
+    return verify_grounding(
+        candidate,
+        redacted_text,
+        confidence_threshold=confidence_threshold,
+        financial_threshold_inr=financial_threshold_inr,
+    )

@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import JSON, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.engine import Dialect
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import TypeDecorator
@@ -69,6 +69,7 @@ class ProcessedEvent(Base):
     site_code: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     raw_notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
     payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    payload_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     embedding: Mapped[list[float] | None] = mapped_column(EmbeddingVector(128), nullable=True)
     ingested_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -204,3 +205,44 @@ class ErpSyncJob(Base):
         default=utc_now,
     )
     synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class TenantConfig(Base):
+    """Per-tenant AI extraction thresholds, provider routing, and ERP webhook settings."""
+
+    __tablename__ = "tenant_configs"
+
+    tenant_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    display_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    auto_approve_confidence: Mapped[float] = mapped_column(Float, nullable=False, default=0.85)
+    financial_escalation_threshold_inr: Mapped[float] = mapped_column(
+        Float,
+        nullable=False,
+        default=50000.0,
+    )
+    llm_provider: Mapped[str] = mapped_column(String(32), nullable=False, default="heuristic")
+    erp_webhook_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+    )
+
+
+class TenantApiKey(Base):
+    """Scoped machine-to-machine API key hashed with SHA-256 for mobile/ERP ingestion."""
+
+    __tablename__ = "tenant_api_keys"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    key_prefix: Mapped[str] = mapped_column(String(24), nullable=False)
+    key_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    label: Mapped[str] = mapped_column(String(128), nullable=False)
+    role: Mapped[str] = mapped_column(String(32), nullable=False, default="field_tech")
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+    )

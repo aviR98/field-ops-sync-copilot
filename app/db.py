@@ -67,6 +67,11 @@ def init_db(bind_engine: Engine | None = None) -> None:
             col_type = "VECTOR(128)" if target_engine.dialect.name == "postgresql" else "JSON"
             with target_engine.begin() as conn:
                 conn.execute(text(f"ALTER TABLE processed_events ADD COLUMN embedding {col_type}"))
+        if "payload_hash" not in p_cols:
+            with target_engine.begin() as conn:
+                conn.execute(
+                    text("ALTER TABLE processed_events ADD COLUMN payload_hash VARCHAR(64)")
+                )
 
 
 def get_db() -> Generator[Session, None, None]:

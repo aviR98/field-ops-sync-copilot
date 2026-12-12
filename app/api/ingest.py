@@ -1,5 +1,6 @@
 """Idempotent ingestion, event listing, and PII-redacted tenant export routes."""
 
+import hashlib
 import json
 from typing import Any, Literal
 
@@ -27,6 +28,30 @@ from app.services.hybrid_search import compute_event_embedding
 from app.services.pii_redactor import redact_pii
 
 router = APIRouter(tags=["ingestion"])
+
+
+class IdempotencyConflictError(Exception):
+    """Raised when an existing idempotency_key is reused with a different payload_hash."""
+
+    def __init__(self, idempotency_key: str) -> None:
+        self.idempotency_key = idempotency_key
+        super().__init__(f"idempotency_key '{idempotency_key}' reused with a different payload")
+
+
+def compute_payload_hash(event: AuditEvent) -> str:
+    """Compute canonical SHA-256 hex digest over normalized AuditEvent content fields."""
+    canonical = json.dumps(
+        {
+            "device_id": event.device_id,
+            "site_code": event.site_code,
+            "raw_notes": event.raw_notes,
+            "payload": event.payload,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def format_validation_error(exc: ValidationError) -> str:
@@ -62,7 +87,8 @@ def persist_audit_event(
     event: AuditEvent,
     tenant_id: str,
 ) -> tuple[Literal["ingested", "duplicate_ignored"], ProcessedEvent]:
-    """Insert a new ProcessedEvent or return existing row on duplicate idempotency_key."""
+    """Insert a new ProcessedEvent or return existing row on matching payload_hash."""
+    new_hash = compute_payload_hash(event)
     existing = db.scalar(
         select(ProcessedEvent).where(ProcessedEvent.idempotency_key == event.idempotency_key)
     )
@@ -72,6 +98,8 @@ def persist_audit_event(
                 status_code=409,
                 detail="idempotency_key already claimed under another tenant",
             )
+        if existing.payload_hash is not None and existing.payload_hash != new_hash:
+            raise IdempotencyConflictError(event.idempotency_key)
         return "duplicate_ignored", existing
 
     record = ProcessedEvent(
@@ -81,6 +109,7 @@ def persist_audit_event(
         site_code=event.site_code,
         raw_notes=event.raw_notes,
         payload=event.payload,
+        payload_hash=new_hash,
         embedding=compute_event_embedding(
             site_code=event.site_code,
             device_id=event.device_id,
@@ -106,6 +135,8 @@ def persist_audit_event(
                 status_code=409,
                 detail="idempotency_key already claimed under another tenant",
             ) from exc
+        if concurrent.payload_hash is not None and concurrent.payload_hash != new_hash:
+            raise IdempotencyConflictError(event.idempotency_key) from exc
         return "duplicate_ignored", concurrent
 
 

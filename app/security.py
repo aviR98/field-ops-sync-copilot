@@ -1,5 +1,6 @@
-"""Multi-tenant JWT/OIDC authentication, RBAC enforcement, and immutable audit logging."""
+"""Multi-tenant JWT, scoped API-key auth, RBAC enforcement, and immutable audit logging."""
 
+import hashlib
 import os
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
@@ -9,9 +10,11 @@ import jwt
 from fastapi import Depends, Header, HTTPException
 from jwt import InvalidTokenError
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import AuditLog, utc_now
+from app.db import get_db
+from app.models import AuditLog, TenantApiKey, utc_now
 
 OperatorRole = Literal["field_tech", "ops_manager", "admin"]
 VALID_ROLES: tuple[OperatorRole, ...] = ("field_tech", "ops_manager", "admin")
@@ -20,18 +23,23 @@ _DEV_FALLBACK_SECRET = "dev-only-local-jwt-secret-change-in-prod"
 
 
 class OperatorContext(BaseModel):
-    """Authenticated tenant and role context derived from JWT or local dev headers."""
+    """Authenticated tenant and role context derived from JWT, API key, or dev headers."""
 
     tenant_id: str = Field(..., min_length=1, max_length=64)
     role: OperatorRole
     operator_id: str = Field(..., min_length=1, max_length=128)
-    auth_scheme: Literal["jwt", "dev_headers"] = "dev_headers"
+    auth_scheme: Literal["jwt", "api_key", "dev_headers"] = "dev_headers"
 
 
 def get_auth_mode() -> Literal["jwt", "dev_headers"]:
-    """Resolve auth mode from environment ('jwt' enforces strict Bearer tokens)."""
+    """Resolve auth mode from environment ('jwt' enforces strict Bearer/API-key auth)."""
     mode = os.getenv("AUTH_MODE", "dev_headers").strip().lower()
     return "jwt" if mode == "jwt" else "dev_headers"
+
+
+def hash_api_key(raw_key: str) -> str:
+    """Compute SHA-256 hex digest for storing and verifying scoped API keys."""
+    return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
 
 
 def _resolve_jwt_key(for_signing: bool = False) -> str:
@@ -130,13 +138,39 @@ def decode_bearer_token(token: str) -> OperatorContext:
     )
 
 
+def _resolve_api_key(raw_key: str, db: Session) -> OperatorContext:
+    """Authenticate a machine-to-machine X-API-Key via SHA-256 hash lookup."""
+    hashed = hash_api_key(raw_key)
+    key_row = db.scalar(
+        select(TenantApiKey).where(
+            TenantApiKey.key_hash == hashed,
+            TenantApiKey.is_active.is_(True),
+        )
+    )
+    if key_row is None:
+        raise HTTPException(status_code=401, detail="Invalid or revoked X-API-Key")
+
+    role_norm = key_row.role.strip().lower()
+    if role_norm not in VALID_ROLES:
+        raise HTTPException(status_code=403, detail="API key has invalid role configuration")
+
+    return OperatorContext(
+        tenant_id=key_row.tenant_id,
+        role=role_norm,  # type: ignore[arg-type]
+        operator_id=f"apikey:{key_row.key_prefix}",
+        auth_scheme="api_key",
+    )
+
+
 def get_operator_context(
     authorization: str | None = Header(default=None, alias="Authorization"),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     x_tenant_id: str = Header(default="default_tenant", alias="X-Tenant-ID"),
     x_operator_role: str = Header(default="ops_manager", alias="X-Operator-Role"),
     x_operator_id: str = Header(default="system-operator", alias="X-Operator-ID"),
+    db: Session = Depends(get_db),
 ) -> OperatorContext:
-    """Resolve authenticated OperatorContext from Bearer JWT or dev headers."""
+    """Resolve authenticated OperatorContext from Bearer JWT, X-API-Key, or dev headers."""
     if authorization is not None and authorization.strip():
         scheme, _, token = authorization.strip().partition(" ")
         if scheme.lower() != "bearer" or not token:
@@ -147,10 +181,13 @@ def get_operator_context(
             )
         return decode_bearer_token(token.strip())
 
+    if x_api_key is not None and x_api_key.strip():
+        return _resolve_api_key(x_api_key.strip(), db)
+
     if get_auth_mode() == "jwt":
         raise HTTPException(
             status_code=401,
-            detail="Missing Authorization Bearer token",
+            detail="Missing Authorization Bearer token or X-API-Key",
             headers={"WWW-Authenticate": "Bearer"},
         )
 

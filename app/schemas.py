@@ -5,7 +5,15 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from app.models import AuditLog, ErpSyncJob, ExtractedInsight, ProcessedEvent, QuarantinedEvent
+from app.models import (
+    AuditLog,
+    ErpSyncJob,
+    ExtractedInsight,
+    ProcessedEvent,
+    QuarantinedEvent,
+    TenantApiKey,
+    TenantConfig,
+)
 from app.services.hybrid_search import HybridSearchHit
 
 
@@ -55,6 +63,7 @@ class ProcessedEventRecord(BaseModel):
     site_code: str
     raw_notes: str
     payload: dict[str, Any]
+    payload_hash: str | None = None
     ingested_at: str
 
 
@@ -246,6 +255,80 @@ class TokenResponse(BaseModel):
     token_type: Literal["bearer"] = "bearer"
 
 
+class DemoLoginRequest(BaseModel):
+    """Request schema for POST /auth/demo-login."""
+
+    email: str = Field(..., min_length=3, max_length=255)
+    tenant_id: str = Field(default="default_tenant", min_length=1, max_length=64)
+    role: Literal["field_tech", "ops_manager", "admin"] = "ops_manager"
+    demo_passcode: str | None = None
+
+
+class DemoLoginUser(BaseModel):
+    """Authenticated user metadata returned by /auth/demo-login."""
+
+    email: str
+    tenant_id: str
+    role: Literal["field_tech", "ops_manager", "admin"]
+
+
+class DemoLoginResponse(BaseModel):
+    """JWT login response returned by /auth/demo-login."""
+
+    access_token: str
+    token_type: Literal["bearer"] = "bearer"
+    expires_in: int = 86400
+    user: DemoLoginUser
+
+
+class TenantConfigRecord(BaseModel):
+    """Serialized per-tenant AI extraction and ERP routing configuration."""
+
+    tenant_id: str
+    display_name: str
+    auto_approve_confidence: float = Field(ge=0.0, le=1.0)
+    financial_escalation_threshold_inr: float = Field(ge=0.0)
+    llm_provider: Literal["heuristic", "openai", "ollama"]
+    erp_webhook_url: str | None = None
+    updated_at: str
+
+
+class TenantConfigUpdate(BaseModel):
+    """Payload to update per-tenant extraction thresholds, LLM provider, and ERP webhook."""
+
+    display_name: str | None = Field(default=None, min_length=1, max_length=128)
+    auto_approve_confidence: float = Field(default=0.85, ge=0.0, le=1.0)
+    financial_escalation_threshold_inr: float = Field(default=50000.0, ge=0.0)
+    llm_provider: Literal["heuristic", "openai", "ollama"] = "heuristic"
+    erp_webhook_url: str | None = Field(default=None, max_length=512)
+
+
+class TenantApiKeyCreateRequest(BaseModel):
+    """Payload to mint a scoped machine-to-machine API key."""
+
+    label: str = Field(..., min_length=1, max_length=128)
+    role: Literal["field_tech", "ops_manager", "admin"] = "field_tech"
+
+
+class TenantApiKeyRecord(BaseModel):
+    """Metadata for a stored TenantApiKey (never exposes raw secret or hash)."""
+
+    id: int
+    tenant_id: str
+    key_prefix: str
+    label: str
+    role: Literal["field_tech", "ops_manager", "admin"]
+    is_active: bool
+    created_at: str
+
+
+class TenantApiKeyCreatedResponse(BaseModel):
+    """Response returned once on API key creation, including the raw secret key."""
+
+    api_key: str
+    record: TenantApiKeyRecord
+
+
 def to_utc_iso(dt: datetime) -> str:
     """Normalize naive or aware datetimes to UTC ISO-8601 strings."""
     if dt.tzinfo is None:
@@ -263,6 +346,7 @@ def serialize_processed(row: ProcessedEvent) -> ProcessedEventRecord:
         site_code=row.site_code,
         raw_notes=row.raw_notes,
         payload=row.payload,
+        payload_hash=row.payload_hash,
         ingested_at=to_utc_iso(row.ingested_at),
     )
 
@@ -338,4 +422,36 @@ def serialize_erp_job(row: ErpSyncJob) -> ErpSyncJobRecord:
         external_erp_ref=row.external_erp_ref,
         created_at=to_utc_iso(row.created_at),
         synced_at=to_utc_iso(row.synced_at) if row.synced_at is not None else None,
+    )
+
+
+def serialize_tenant_config(row: TenantConfig) -> TenantConfigRecord:
+    """Convert a TenantConfig ORM row to its Pydantic response schema."""
+    provider: Literal["heuristic", "openai", "ollama"] = (
+        row.llm_provider if row.llm_provider in ("heuristic", "openai", "ollama") else "heuristic"  # type: ignore[assignment]
+    )
+    return TenantConfigRecord(
+        tenant_id=row.tenant_id,
+        display_name=row.display_name,
+        auto_approve_confidence=row.auto_approve_confidence,
+        financial_escalation_threshold_inr=row.financial_escalation_threshold_inr,
+        llm_provider=provider,
+        erp_webhook_url=row.erp_webhook_url,
+        updated_at=to_utc_iso(row.updated_at),
+    )
+
+
+def serialize_api_key(row: TenantApiKey) -> TenantApiKeyRecord:
+    """Convert a TenantApiKey ORM row to its Pydantic response schema."""
+    role_val: Literal["field_tech", "ops_manager", "admin"] = (
+        row.role if row.role in ("field_tech", "ops_manager", "admin") else "field_tech"  # type: ignore[assignment]
+    )
+    return TenantApiKeyRecord(
+        id=row.id,
+        tenant_id=row.tenant_id,
+        key_prefix=row.key_prefix,
+        label=row.label,
+        role=role_val,
+        is_active=row.is_active,
+        created_at=to_utc_iso(row.created_at),
     )

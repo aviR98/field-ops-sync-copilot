@@ -6,7 +6,7 @@
   "sku_f1": 1.0,
   "grounding_rate": 1.0,
   "hitl_routing_accuracy": 1.0,
-  "p95_latency_ms": 0.0339,
+  "p95_latency_ms": 0.0294,
   "gates_passed": true,
   "failures": [
     {
@@ -16,5 +16,5 @@
       "actual": "high"
     }
   ],
-  "markdown_summary": "# Golden-Dataset Evaluation Report (PASS)\n\n- **Dataset Size:** 50 examples\n- **P95 Extraction Latency:** 0.034 ms\n\n| Metric | Score | Gate | Status |\n| --- | --- | --- | --- |\n| PII Recall | 100.00% | >= 98% | PASS |\n| Category Accuracy | 100.00% | >= 90% | PASS |\n| Urgency Accuracy | 98.00% | >= 90% | PASS |\n| SKU Extraction F1 | 100.00% | >= 90% | PASS |\n| Evidence Grounding Rate | 100.00% | >= 95% | PASS |\n| HITL Routing Accuracy | 100.00% | info | INFO |\n"
+  "markdown_summary": "# Golden-Dataset Evaluation Report (PASS)\n\n- **Dataset Size:** 50 examples\n- **P95 Extraction Latency:** 0.029 ms\n\n| Metric | Score | Gate | Status |\n| --- | --- | --- | --- |\n| PII Recall | 100.00% | >= 98% | PASS |\n| Category Accuracy | 100.00% | >= 90% | PASS |\n| Urgency Accuracy | 98.00% | >= 90% | PASS |\n| SKU Extraction F1 | 100.00% | >= 90% | PASS |\n| Evidence Grounding Rate | 100.00% | >= 95% | PASS |\n| HITL Routing Accuracy | 100.00% | info | INFO |\n"
 }

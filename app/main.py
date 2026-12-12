@@ -4,10 +4,22 @@ import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
-from app.api import audit, auth, erp_sync, extraction, ingest, quarantine, search, system
+from app.api import (
+    audit,
+    auth,
+    erp_sync,
+    extraction,
+    ingest,
+    quarantine,
+    search,
+    system,
+    tenants,
+)
+from app.api.ingest import IdempotencyConflictError
 from app.db import get_db, init_db
 
 
@@ -35,8 +47,25 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+@app.exception_handler(IdempotencyConflictError)
+async def handle_idempotency_conflict(
+    _request: Request,
+    exc: IdempotencyConflictError,
+) -> JSONResponse:
+    """Return HTTP 409 Conflict when an idempotency_key is reused with a mutated payload."""
+    return JSONResponse(
+        status_code=409,
+        content={
+            "status": "idempotency_conflict",
+            "idempotency_key": exc.idempotency_key,
+            "detail": str(exc),
+        },
+    )
+
+
 app.include_router(system.router)
 app.include_router(auth.router)
+app.include_router(tenants.router)
 app.include_router(ingest.router)
 app.include_router(quarantine.router)
 app.include_router(extraction.router)

@@ -28,10 +28,13 @@ def test_alembic_upgrade_and_downgrade_lifecycle(tmp_path: Path) -> None:
             "extracted_insights",
             "audit_logs",
             "erp_sync_outbox",
+            "tenant_configs",
+            "tenant_api_keys",
             "alembic_version",
         }.issubset(tables)
         processed_cols = {col["name"] for col in inspector.get_columns("processed_events")}
         assert "embedding" in processed_cols
+        assert "payload_hash" in processed_cols
     finally:
         engine.dispose()
 
@@ -44,5 +47,7 @@ def test_alembic_upgrade_and_downgrade_lifecycle(tmp_path: Path) -> None:
         assert "extracted_insights" not in remaining
         assert "audit_logs" not in remaining
         assert "erp_sync_outbox" not in remaining
+        assert "tenant_configs" not in remaining
+        assert "tenant_api_keys" not in remaining
     finally:
         engine_after.dispose()

@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.logging_config import logger
-from app.models import ErpSyncJob, ExtractedInsight, ProcessedEvent, utc_now
+from app.models import ErpSyncJob, ExtractedInsight, ProcessedEvent, TenantConfig, utc_now
 
 CircuitState = Literal["closed", "open", "half_open"]
 
@@ -119,9 +119,9 @@ def enqueue_erp_sync(
     return job
 
 
-def _deliver_to_erp(job: ErpSyncJob) -> str:
-    """Deliver payload to configured ERP_WEBHOOK_URL or deterministic local mock adapter."""
-    webhook_url = os.getenv("ERP_WEBHOOK_URL", "").strip()
+def _deliver_to_erp(job: ErpSyncJob, tenant_webhook_url: str | None = None) -> str:
+    """Deliver payload to tenant/global ERP webhook URL or deterministic local mock adapter."""
+    webhook_url = (tenant_webhook_url or os.getenv("ERP_WEBHOOK_URL", "")).strip()
     if webhook_url:
         response = httpx.post(
             webhook_url,
@@ -169,6 +169,9 @@ def dispatch_pending_erp_syncs(
     skipped = 0
     processed = 0
 
+    tenant_cfg = db.get(TenantConfig, tenant_id)
+    tenant_webhook_url = tenant_cfg.erp_webhook_url if tenant_cfg is not None else None
+
     for job in jobs:
         if (
             not ignore_backoff
@@ -184,7 +187,7 @@ def dispatch_pending_erp_syncs(
         processed += 1
         job.attempt_count += 1
         try:
-            erp_ref = _deliver_to_erp(job)
+            erp_ref = _deliver_to_erp(job, tenant_webhook_url=tenant_webhook_url)
             job.status = "synced"
             job.external_erp_ref = erp_ref
             job.last_error = None

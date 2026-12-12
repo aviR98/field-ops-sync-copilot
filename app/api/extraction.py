@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.api.tenants import get_or_default_tenant_config
 from app.db import get_db
 from app.logging_config import logger
 from app.models import ExtractedInsight, ProcessedEvent, utc_now
@@ -49,8 +50,15 @@ def extract_event_insight(
     if existing is not None and not force:
         return serialize_insight(existing)
 
+    tenant_cfg = get_or_default_tenant_config(db, context.tenant_id)
     redaction = redact_pii(event.raw_notes)
-    work_order = extract_work_order(redaction.redacted_text, payload=event.payload)
+    work_order = extract_work_order(
+        redaction.redacted_text,
+        payload=event.payload,
+        confidence_threshold=tenant_cfg.auto_approve_confidence,
+        financial_threshold_inr=tenant_cfg.financial_escalation_threshold_inr,
+        llm_provider=None if tenant_cfg.llm_provider == "heuristic" else tenant_cfg.llm_provider,
+    )
     review_status = "needs_review" if work_order.requires_human_review else "auto_approved"
 
     if existing is not None:
