@@ -6,7 +6,7 @@
   "sku_f1": 1.0,
   "grounding_rate": 1.0,
   "hitl_routing_accuracy": 1.0,
-  "p95_latency_ms": 0.039,
+  "p95_latency_ms": 0.0387,
   "gates_passed": true,
   "failures": [
     {

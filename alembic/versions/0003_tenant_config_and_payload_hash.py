@@ -11,7 +11,7 @@ import sqlalchemy as sa
 
 from alembic import op
 
-revision: str = "0003_tenant_config_and_payload_hash"
+revision: str = "0003_tenant_cfg_and_hash"
 down_revision: str | None = "0002_pgvector_and_erp_outbox"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None

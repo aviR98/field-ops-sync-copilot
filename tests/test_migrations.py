@@ -6,6 +6,7 @@ from sqlalchemy import inspect
 
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from app.db import create_sqlalchemy_engine
 
 
@@ -16,6 +17,12 @@ def test_alembic_upgrade_and_downgrade_lifecycle(tmp_path: Path) -> None:
 
     alembic_cfg = Config(str(Path(__file__).resolve().parent.parent / "alembic.ini"))
     alembic_cfg.set_main_option("sqlalchemy.url", db_url)
+
+    script_dir = ScriptDirectory.from_config(alembic_cfg)
+    for rev in script_dir.walk_revisions():
+        assert len(rev.revision) <= 32, (
+            f"Alembic revision '{rev.revision}' exceeds PostgreSQL VARCHAR(32) limit"
+        )
 
     command.upgrade(alembic_cfg, "head")
     engine = create_sqlalchemy_engine(db_url)

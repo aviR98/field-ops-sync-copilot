@@ -12,7 +12,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "0004_security_hardening"
-down_revision: str | None = "0003_tenant_config_and_payload_hash"
+down_revision: str | None = "0003_tenant_cfg_and_hash"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
