@@ -20,6 +20,9 @@ import {
   QuarantinedEventRecord,
   TenantApiKeyRecord,
   TenantMetrics,
+  TenantSchemaDefinitionRecord,
+  TenantSchemaTemplateInfo,
+  TenantUsageResponse,
   bulkHealQuarantine,
   createTenantApiKey,
   dispatchErpOutbox,
@@ -31,14 +34,19 @@ import {
   fetchReviewQueue,
   fetchTenantApiKeys,
   fetchTenantConfig,
+  fetchTenantSchemas,
+  fetchTenantUsage,
   ingestBatchFile,
   ingestRawEvent,
   logoutSession,
   replayQuarantine,
   revokeTenantApiKey,
+  rotateWebhookSigningSecret,
   runHybridSearch,
+  sendTestHitlAlert,
   submitReviewDecision,
   updateTenantConfig,
+  updateTenantSchema,
 } from "./api.ts";
 import { formatInr, formatStatusLabel, formatTimestamp } from "./formatters.ts";
 
@@ -217,6 +225,16 @@ export default function App() {
   const [cfgThresholdInr, setCfgThresholdInr] = useState("50000");
   const [cfgProvider, setCfgProvider] = useState<"heuristic" | "ollama" | "openai">("heuristic");
   const [cfgWebhookUrl, setCfgWebhookUrl] = useState("");
+  const [cfgSinkType, setCfgSinkType] = useState<"webhook" | "postgres_upsert" | "mock">("webhook");
+  const [cfgSigningSecret, setCfgSigningSecret] = useState("");
+  const [cfgTargetDsn, setCfgTargetDsn] = useState("");
+  const [cfgTargetTable, setCfgTargetTable] = useState("synced_work_orders");
+  const [cfgSlackUrl, setCfgSlackUrl] = useState("");
+  const [cfgMonthlyQuota, setCfgMonthlyQuota] = useState("10000");
+  const [activeSchema, setActiveSchema] = useState<TenantSchemaDefinitionRecord | null>(null);
+  const [availableTemplates, setAvailableTemplates] = useState<TenantSchemaTemplateInfo[]>([]);
+  const [tenantUsage, setTenantUsage] = useState<TenantUsageResponse | null>(null);
+  const [quickstartDismissed, setQuickstartDismissed] = useState(false);
   const [apiKeys, setApiKeys] = useState<TenantApiKeyRecord[]>([]);
   const [newKeyLabel, setNewKeyLabel] = useState("");
   const [newKeyRole, setNewKeyRole] = useState<OperatorRole>("field_tech");
@@ -312,8 +330,15 @@ export default function App() {
           setMetrics(m);
           setErpJobs(erp.items);
         } else {
-          const m = await fetchMetrics(ctx, signal);
+          const [m, u, sc] = await Promise.all([
+            fetchMetrics(ctx, signal),
+            fetchTenantUsage(ctx, signal),
+            fetchTenantSchemas(ctx, signal),
+          ]);
           setMetrics(m);
+          setTenantUsage(u);
+          setActiveSchema(sc.active_schema);
+          setAvailableTemplates(sc.available_templates);
           if (role === "ops_manager" || role === "admin") {
             const cfg = await fetchTenantConfig(ctx, signal);
             setCfgDisplayName(cfg.display_name);
@@ -321,6 +346,12 @@ export default function App() {
             setCfgThresholdInr(String(cfg.financial_escalation_threshold_inr));
             setCfgProvider(cfg.llm_provider);
             setCfgWebhookUrl(cfg.erp_webhook_url ?? "");
+            setCfgSinkType(cfg.sink_type ?? "webhook");
+            setCfgSigningSecret(cfg.webhook_signing_secret ?? "");
+            setCfgTargetDsn(cfg.target_postgres_dsn ?? "");
+            setCfgTargetTable(cfg.target_table_name ?? "synced_work_orders");
+            setCfgSlackUrl(cfg.slack_alert_webhook_url ?? "");
+            setCfgMonthlyQuota(String(cfg.monthly_event_quota ?? 10000));
           }
           if (role === "admin") {
             const keys = await fetchTenantApiKeys(ctx, signal);
@@ -623,22 +654,76 @@ export default function App() {
   async function handleSaveTenantConfig(e: FormEvent) {
     e.preventDefault();
     try {
-      await updateTenantConfig(ctx, {
+      const updated = await updateTenantConfig(ctx, {
         display_name: cfgDisplayName.trim() || tenantId,
         auto_approve_confidence: Number(cfgConfidence),
         financial_escalation_threshold_inr: Number(cfgThresholdInr),
         llm_provider: cfgProvider,
         erp_webhook_url: cfgWebhookUrl.trim() || null,
+        sink_type: cfgSinkType,
+        target_postgres_dsn: cfgTargetDsn.trim() || null,
+        target_table_name: cfgTargetTable.trim() || "synced_work_orders",
+        slack_alert_webhook_url: cfgSlackUrl.trim() || null,
+        monthly_event_quota: Number(cfgMonthlyQuota) || 10000,
       });
+      setCfgSigningSecret(updated.webhook_signing_secret ?? cfgSigningSecret);
       setBanner({
         kind: "info",
-        text: `Workspace extraction policy saved for ${tenantId}.`,
+        text: `Workspace extraction & sink policy saved for ${tenantId}.`,
       });
       await refreshActiveView();
     } catch (err) {
       setBanner({
         kind: "error",
         text: err instanceof Error ? err.message : "Failed to save workspace config.",
+      });
+    }
+  }
+
+  async function handleActivateTemplate(templateKey: string) {
+    try {
+      const res = await updateTenantSchema(ctx, { template_key: templateKey });
+      setActiveSchema(res.active_schema);
+      setAvailableTemplates(res.available_templates);
+      setBanner({
+        kind: "info",
+        text: `Active extraction template switched to ${res.active_schema.name}.`,
+      });
+    } catch (err) {
+      setBanner({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Failed to switch extraction template.",
+      });
+    }
+  }
+
+  async function handleRotateSecret() {
+    try {
+      const updated = await rotateWebhookSigningSecret(ctx);
+      setCfgSigningSecret(updated.webhook_signing_secret);
+      setBanner({
+        kind: "info",
+        text: "Webhook HMAC-SHA256 signing secret rotated.",
+      });
+    } catch (err) {
+      setBanner({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Failed to rotate signing secret.",
+      });
+    }
+  }
+
+  async function handleSendTestAlert() {
+    try {
+      const res = await sendTestHitlAlert(ctx);
+      setBanner({
+        kind: res.delivered ? "info" : "error",
+        text: res.detail,
+      });
+    } catch (err) {
+      setBanner({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Failed to send test alert.",
       });
     }
   }
@@ -841,6 +926,52 @@ export default function App() {
         <main id="main-content" className="workspace">
           {activeTab === "telemetry" && (
             <>
+              {!quickstartDismissed && events.length === 0 && (
+                <section className="quickstart-banner" aria-label="3-Step Workspace Quickstart">
+                  <div className="panel-header" style={{ marginBottom: 4 }}>
+                    <h2 style={{ margin: 0, fontSize: "0.98rem" }}>
+                      Workspace Onboarding Quickstart
+                    </h2>
+                    <button
+                      type="button"
+                      onClick={() => setQuickstartDismissed(true)}
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                  <div className="quickstart-steps">
+                    <div className="quickstart-step">
+                      <strong>1. Pick Vertical Template</strong>
+                      <p className="subtitle" style={{ margin: "4px 0 8px" }}>
+                        Choose Warehouse Shrinkage, Field Maintenance, or Logistics POD Exception.
+                      </p>
+                      <button type="button" onClick={() => switchTab("settings")}>
+                        Open Templates
+                      </button>
+                    </div>
+                    <div className="quickstart-step">
+                      <strong>2. Upload CSV or Ingest Event</strong>
+                      <p className="subtitle" style={{ margin: "4px 0 8px" }}>
+                        Drop legacy exports or trigger a live field audit with PII + SKU cues.
+                      </p>
+                      <button type="button" onClick={() => openIngestModal("hitl")}>
+                        Try Sample Event
+                      </button>
+                    </div>
+                    <div className="quickstart-step">
+                      <strong>3. Review HITL &amp; Sync to Sink</strong>
+                      <p className="subtitle" style={{ margin: "4px 0 8px" }}>
+                        Approve high-value escalations and flush verified orders to Webhook or
+                        Postgres.
+                      </p>
+                      <button type="button" onClick={() => switchTab("erp")}>
+                        View ERP Outbox
+                      </button>
+                    </div>
+                  </div>
+                </section>
+              )}
+
               <section className="metrics-grid" aria-label="Tenant KPI Summary">
                 <div className="card metric-card">
                   <div className="metric-label">Processed Events</div>
@@ -1350,13 +1481,87 @@ export default function App() {
 
           {activeTab === "settings" && (
             <>
+              <section className="panel" aria-label="Monthly Usage & Plan Quota">
+                <div className="panel-header">
+                  <h2>Monthly Usage &amp; Plan Quota</h2>
+                  <span className="badge info">{tenantUsage?.billing_month ?? "Current"}</span>
+                </div>
+                <div className="subtitle">
+                  Ingested:{" "}
+                  <strong className="mono">
+                    {tenantUsage?.events_ingested ?? 0} / {tenantUsage?.monthly_event_quota ?? 10000}
+                  </strong>{" "}
+                  events ({(tenantUsage?.utilization_pct ?? 0).toFixed(1)}% utilized)
+                </div>
+                <div className="usage-bar-track" role="progressbar" aria-label="Monthly event quota usage" aria-valuenow={Math.min(100, Math.round(tenantUsage?.utilization_pct ?? 0))} aria-valuemin={0} aria-valuemax={100}>
+                  <div
+                    className={`usage-bar-fill ${(tenantUsage?.utilization_pct ?? 0) >= 85 ? "warn" : ""}`}
+                    style={{ width: `${Math.min(100, tenantUsage?.utilization_pct ?? 0)}%` }}
+                  />
+                </div>
+                <div className="metrics-grid">
+                  <div className="card metric-card">
+                    <div className="metric-label">Events Ingested</div>
+                    <div className="metric-value">{tenantUsage?.events_ingested ?? 0}</div>
+                  </div>
+                  <div className="card metric-card warn">
+                    <div className="metric-label">Events Quarantined</div>
+                    <div className="metric-value">{tenantUsage?.events_quarantined ?? 0}</div>
+                  </div>
+                  <div className="card metric-card neutral">
+                    <div className="metric-label">AI Extractions</div>
+                    <div className="metric-value">{tenantUsage?.ai_extractions ?? 0}</div>
+                  </div>
+                  <div className="card metric-card ok">
+                    <div className="metric-label">Sink Dispatches</div>
+                    <div className="metric-value">{tenantUsage?.erp_dispatches ?? 0}</div>
+                  </div>
+                </div>
+              </section>
+
+              <section className="panel" aria-label="Vertical Schema Template Selector">
+                <div className="panel-header">
+                  <h2>Vertical Schema Template Selector</h2>
+                  <span className="badge ok">
+                    Active: {activeSchema?.name ?? "Warehouse Shrinkage"}
+                  </span>
+                </div>
+                <div className="template-grid">
+                  {availableTemplates.map((tpl) => {
+                    const isActive = activeSchema?.template_key === tpl.template_key;
+                    return (
+                      <div
+                        key={tpl.template_key}
+                        className={`template-card ${isActive ? "active" : ""}`}
+                      >
+                        <div>
+                          <strong>{tpl.name}</strong>
+                          <p className="subtitle" style={{ margin: "6px 0 0" }}>
+                            {tpl.description}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          className={isActive ? "" : "primary"}
+                          disabled={isActive || role === "field_tech"}
+                          onClick={() => void handleActivateTemplate(tpl.template_key)}
+                        >
+                          {isActive ? "Active Template" : `Activate ${tpl.name}`}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+
               <section className="panel">
                 <div className="panel-header">
-                  <h2>Workspace Extraction Policy &amp; BYOM Routing</h2>
+                  <h2>Workspace Policy, Outbound Sinks &amp; Slack Alerts</h2>
                 </div>
                 {role === "field_tech" ? (
                   <div className="inline-alert info">
-                    Ops Manager or Admin role is required to view or modify tenant extraction rules.
+                    Ops Manager or Admin role is required to view or modify tenant extraction and
+                    sink rules.
                   </div>
                 ) : (
                   <form onSubmit={(e) => void handleSaveTenantConfig(e)}>
@@ -1408,7 +1613,23 @@ export default function App() {
                         </select>
                       </label>
                       <label className="field-group">
-                        <span>Tenant ERP Webhook URL (optional)</span>
+                        <span>Outbound ERP Sink Type</span>
+                        <select
+                          aria-label="Outbound ERP Sink Type"
+                          value={cfgSinkType}
+                          onChange={(e) =>
+                            setCfgSinkType(
+                              e.target.value as "webhook" | "postgres_upsert" | "mock"
+                            )
+                          }
+                        >
+                          <option value="webhook">HMAC-Signed Webhook</option>
+                          <option value="postgres_upsert">Postgres Upsert Sink</option>
+                          <option value="mock">Local Mock ERP Adapter</option>
+                        </select>
+                      </label>
+                      <label className="field-group">
+                        <span>Tenant ERP Webhook URL</span>
                         <input
                           type="url"
                           placeholder="https://erp.internal.corp/work-orders"
@@ -1417,10 +1638,65 @@ export default function App() {
                           onChange={(e) => setCfgWebhookUrl(e.target.value)}
                         />
                       </label>
+                      <label className="field-group">
+                        <span>Target Postgres DSN (for Postgres Upsert)</span>
+                        <input
+                          type="text"
+                          placeholder="postgresql+psycopg://user:pass@db.corp:5432/erp"
+                          aria-label="Target Postgres DSN"
+                          value={cfgTargetDsn}
+                          onChange={(e) => setCfgTargetDsn(e.target.value)}
+                        />
+                      </label>
+                      <label className="field-group">
+                        <span>Target Upsert Table Name</span>
+                        <input
+                          type="text"
+                          aria-label="Target Upsert Table Name"
+                          value={cfgTargetTable}
+                          onChange={(e) => setCfgTargetTable(e.target.value)}
+                        />
+                      </label>
+                      <label className="field-group">
+                        <span>Slack / Teams HITL Alert Webhook URL</span>
+                        <input
+                          type="url"
+                          placeholder="https://hooks.slack.com/services/..."
+                          aria-label="Slack HITL Alert Webhook URL"
+                          value={cfgSlackUrl}
+                          onChange={(e) => setCfgSlackUrl(e.target.value)}
+                        />
+                      </label>
+                      <label className="field-group">
+                        <span>Monthly Event Quota</span>
+                        <input
+                          type="number"
+                          min="100"
+                          aria-label="Monthly Event Quota"
+                          value={cfgMonthlyQuota}
+                          onChange={(e) => setCfgMonthlyQuota(e.target.value)}
+                        />
+                      </label>
                     </div>
+
+                    {cfgSigningSecret && (
+                      <div className="inline-alert info" style={{ marginTop: 12 }}>
+                        <div className="secret-row">
+                          <strong>HMAC-SHA256 Secret (X-FieldOps-Signature):</strong>
+                          <span className="mono">{cfgSigningSecret}</span>
+                          <button type="button" onClick={() => void handleRotateSecret()}>
+                            Rotate Secret
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
                     <div className="row-actions">
                       <button type="submit" className="primary">
                         Save Workspace Policy
+                      </button>
+                      <button type="button" onClick={() => void handleSendTestAlert()}>
+                        Send Test Alert
                       </button>
                     </div>
                   </form>

@@ -64,6 +64,8 @@ export interface ExtractedWorkOrder {
   evidence_spans: string[];
   confidence_score: number;
   requires_human_review: boolean;
+  schema_template_key?: string;
+  vertical_attributes?: Record<string, unknown>;
 }
 
 export interface ExtractedInsightRecord {
@@ -114,6 +116,13 @@ export interface TenantConfigRecord {
   financial_escalation_threshold_inr: number;
   llm_provider: "heuristic" | "ollama" | "openai";
   erp_webhook_url: string | null;
+  sink_type: "webhook" | "postgres_upsert" | "mock";
+  webhook_signing_secret: string;
+  target_postgres_dsn: string | null;
+  has_target_postgres_dsn: boolean;
+  target_table_name: string;
+  slack_alert_webhook_url: string | null;
+  monthly_event_quota: number;
   updated_at: string;
 }
 
@@ -123,6 +132,46 @@ export interface TenantConfigUpdate {
   financial_escalation_threshold_inr: number;
   llm_provider: "heuristic" | "ollama" | "openai";
   erp_webhook_url?: string | null;
+  sink_type?: "webhook" | "postgres_upsert" | "mock";
+  target_postgres_dsn?: string | null;
+  target_table_name?: string;
+  slack_alert_webhook_url?: string | null;
+  monthly_event_quota?: number;
+}
+
+export interface TenantSchemaTemplateInfo {
+  template_key: string;
+  name: string;
+  description: string;
+  json_schema: Record<string, unknown>;
+}
+
+export interface TenantSchemaDefinitionRecord {
+  id: number | null;
+  tenant_id: string;
+  template_key: string;
+  name: string;
+  description: string;
+  json_schema: Record<string, unknown>;
+  is_active: boolean;
+  updated_at: string;
+}
+
+export interface TenantSchemasResponse {
+  active_schema: TenantSchemaDefinitionRecord;
+  available_templates: TenantSchemaTemplateInfo[];
+}
+
+export interface TenantUsageResponse {
+  tenant_id: string;
+  billing_month: string;
+  events_ingested: number;
+  events_quarantined: number;
+  ai_extractions: number;
+  erp_dispatches: number;
+  monthly_event_quota: number;
+  utilization_pct: number;
+  updated_at: string;
 }
 
 export interface TenantApiKeyRecord {
@@ -412,5 +461,45 @@ export function revokeTenantApiKey(
 ): Promise<TenantApiKeyRecord> {
   return apiFetch(`/tenant/api-keys/${keyId}`, ctx, {
     method: "DELETE",
+  });
+}
+
+export function fetchTenantSchemas(
+  ctx: OperatorHeaders,
+  signal?: AbortSignal
+): Promise<TenantSchemasResponse> {
+  return apiFetch("/tenant/schemas", ctx, undefined, signal);
+}
+
+export function updateTenantSchema(
+  ctx: OperatorHeaders,
+  payload: { template_key: string; name?: string; description?: string }
+): Promise<TenantSchemasResponse> {
+  return apiFetch("/tenant/schemas", ctx, {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchTenantUsage(
+  ctx: OperatorHeaders,
+  signal?: AbortSignal
+): Promise<TenantUsageResponse> {
+  return apiFetch("/tenant/usage", ctx, undefined, signal);
+}
+
+export function rotateWebhookSigningSecret(
+  ctx: OperatorHeaders
+): Promise<TenantConfigRecord> {
+  return apiFetch("/tenant/config/rotate-signing-secret", ctx, {
+    method: "POST",
+  });
+}
+
+export function sendTestHitlAlert(
+  ctx: OperatorHeaders
+): Promise<{ delivered: boolean; detail: string }> {
+  return apiFetch("/tenant/test-alert", ctx, {
+    method: "POST",
   });
 }

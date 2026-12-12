@@ -4,7 +4,7 @@
 ![FastAPI 0.168.0](https://img.shields.io/badge/FastAPI-0.168.0-009688?logo=fastapi&logoColor=white)
 ![PostgreSQL 16 + pgvector + RLS](https://img.shields.io/badge/PostgreSQL%2016%20%2B%20pgvector-RLS%20%2B%20SQLAlchemy%202.0-4169E1?logo=postgresql&logoColor=white)
 ![React 19 + TypeScript](https://img.shields.io/badge/React%2019%20%2B%20TypeScript-Vite%208%20%2B%20Vitest%205-61DAFB?logo=react&logoColor=black)
-![CI: pytest + ruff](https://img.shields.io/badge/CI-pytest%20(36%2F36)%20%2B%20ruff%20S-2ea44f)
+![CI: pytest + ruff](https://img.shields.io/badge/CI-pytest%20(42%2F42)%20%2B%20ruff%20S-2ea44f)
 ![Security Audit CI](https://img.shields.io/badge/Security%20Audit-Bandit%20%2B%20pip--audit%20%2B%20Trivy%20%2B%20npm-1f6feb)
 ![Golden Evals](https://img.shields.io/badge/Golden%20Evals-5%2F5%20Gates%20PASS-brightgreen)
 
@@ -164,7 +164,7 @@ export OLLAMA_MODEL=llama3.2
 ### 5. Tests, Security Scans, Golden Evals & 10k Data Generator
 
 ```bash
-make check     # runs ./venv/bin/ruff check . (with Bandit S rules) and ./venv/bin/pytest -v (36/36 tests)
+make check     # runs ./venv/bin/ruff check . (with Bandit S rules) and ./venv/bin/pytest -v (42/42 tests)
 make security  # runs ./venv/bin/ruff check --select S . and tests/test_security_hardening.py
 make ui-test   # runs Vitest + React Testing Library UI E2E suite in frontend/
 make migrate   # applies Alembic migrations (alembic upgrade head)
@@ -194,7 +194,11 @@ make seed      # generates 10,000 dirty enterprise records -> data/enterprise_ev
 | `GET` | `/review-queue` | Tenant Context | Paginated `extracted_insights` (`needs_review`, `auto_approved`, `approved`, `rejected`, `all`) |
 | `POST` | `/review-queue/{insight_id}/decision` | `ops_manager` \| `admin` | Approve/reject extracted insight + immutable `review_decision` audit log |
 | `GET` | `/search` | Tenant Context (rate-limited) | Tenant-isolated hybrid `pgvector`/BM25 + semantic RRF search (`q`, `site_code`, `limit`) |
-| `GET` / `PUT` | `/tenant/config` | `ops_manager` \| `admin` | Read/update confidence cutoff, INR threshold, LLM provider, SSRF-checked ERP webhook |
+| `GET` / `PUT` | `/tenant/config` | `ops_manager` \| `admin` | Read/update confidence cutoff, INR threshold, LLM provider, sink type (`webhook` \| `postgres_upsert`), quota & alerts |
+| `POST` | `/tenant/config/rotate-signing-secret` | `ops_manager` \| `admin` | Rotate per-tenant HMAC-SHA256 `X-FieldOps-Signature` webhook signing secret |
+| `GET` / `PUT` | `/tenant/schemas` | `get_operator_context` / `ops_manager`+`admin` | List & switch active vertical schema (`warehouse_shrinkage`, `field_maintenance`, `logistics_pod_exception`) |
+| `GET` | `/tenant/usage` | Authenticated Caller | Monthly usage counters (`events_ingested`, `events_quarantined`, `ai_extractions`, `erp_dispatches`, `utilization_pct`) |
+| `POST` | `/tenant/test-alert` | `ops_manager` \| `admin` | Fire a test Slack/Teams Block Kit HITL escalation message |
 | `GET` / `POST` | `/tenant/users` | `admin` | Provision & list password-authenticated tenant `OperatorUser` accounts |
 | `GET` / `POST` / `DELETE` | `/tenant/api-keys` | `admin` | List, create (max 25 active, optional expiry), and revoke `X-API-Key` credentials |
 | `GET` | `/erp-sync/outbox` | `ops_manager` \| `admin` | Lists outbound legacy ERP sync jobs (`pending`, `synced`, `retry_scheduled`, `failed`) |
@@ -221,7 +225,9 @@ make seed      # generates 10,000 dirty enterprise records -> data/enterprise_ev
 │       ├── 0002_pgvector_and_erp_outbox.py
 │       ├── 0003_tenant_config_and_payload_hash.py
 │       ├── 0004_security_hardening.py
-│       └── 0005_enterprise_security.py
+│       ├── 0005_enterprise_security.py
+│       ├── 0006_commercial_schemas.py
+│       └── 0007_sinks_and_usage.py
 ├── app/
 │   ├── __init__.py
 │   ├── db.py                        # SQLAlchemy engine, SessionLocal, get_db & init_db
@@ -241,14 +247,18 @@ make seed      # generates 10,000 dirty enterprise records -> data/enterprise_ev
 │   │   ├── quarantine.py            # GET /quarantine, POST /quarantine/{id}/replay, POST /quarantine/bulk-heal
 │   │   ├── search.py                # GET /search (hybrid pgvector/BM25 + semantic RRF)
 │   │   ├── system.py                # GET /health, GET /metrics
-│   │   └── tenants.py               # /tenant/config, /tenant/users, /tenant/api-keys
+│   │   └── tenants.py               # /tenant/config, /schemas, /usage, /test-alert, /users, /api-keys
 │   └── services/
+│       ├── alerts.py                # Non-blocking Slack / Teams Block Kit HITL alert dispatcher
 │       ├── distributed_state.py     # Redis RESP2 / PostgreSQL shared rate-limit & circuit-breaker store
-│       ├── erp_sync.py              # Transactional ERP outbox, SSRF/HMAC delivery & per-tenant CircuitBreaker
-│       ├── extractor.py             # Prompt-guarded ExtractedWorkOrder extraction (OpenAI/Ollama/Heuristic) + verifier
+│       ├── erp_sync.py              # Transactional ERP outbox, HMAC webhook, Postgres upsert sink & CircuitBreaker
+│       ├── extractor.py             # Vertical schema-driven ExtractedWorkOrder extraction (OpenAI/Ollama/Heuristic)
 │       ├── hybrid_search.py         # Tenant-isolated pgvector/tsvector + BM25/cosine RRF search
-│       └── pii_redactor.py          # Pre-LLM PII, secret, Luhn card, IP & context-name redactor
+│       ├── pii_redactor.py          # Pre-LLM PII, secret, Luhn card, IP & context-name redactor
+│       ├── schema_templates.py      # Built-in vertical templates (warehouse_shrinkage, field_maintenance, logistics_pod_exception)
+│       └── usage.py                 # Monthly tenant billing usage & quota metering helpers
 ├── docs/
+│   ├── COMMERCIAL_PITCH.md          # Product positioning, pricing tiers & enterprise security one-pager
 │   ├── SCOPING_MEMO.md              # 1-page FDE architectural trade-off & rollout memo
 │   └── RUNBOOK.md                   # PostgreSQL indexing, P95 latency triage & rollback runbook
 ├── evals/
@@ -277,12 +287,14 @@ make seed      # generates 10,000 dirty enterprise records -> data/enterprise_ev
 │   ├── test_auth_and_erp.py         # JWT auth, PII boundary, pgvector dialect, ERP outbox & circuit breaker tests
 │   ├── test_auth_and_tenant_config.py # 409 hash conflict, demo-login gate, X-API-Key, tenant rules & Ollama tests
 │   ├── test_bulk_heal_and_batch.py  # Rule-based bulk quarantine auto-healing & JSON/CSV/JSONL batch ingest tests
+│   ├── test_commercial_schemas.py   # Vertical templates & schema-driven extraction tests
 │   ├── test_evals.py                # Golden-dataset CI gate verification
 │   ├── test_extraction.py           # PII scrubbing, grounding & > ₹50k routing tests
 │   ├── test_hybrid_search.py        # RRF ranking, tenant isolation & RBAC audit log tests
 │   ├── test_ingest.py               # Persistence, idempotency, quarantine, replay & /metrics tests
 │   ├── test_migrations.py           # Alembic upgrade/downgrade + VARCHAR(32) revision ID test
-│   └── test_security_hardening.py   # Production fail-closed auth, OIDC, RLS/jti, SSRF, distributed state & DoS tests
+│   ├── test_security_hardening.py   # Production fail-closed auth, OIDC, RLS/jti, SSRF, distributed state & DoS tests
+│   └── test_sinks_and_usage.py      # HMAC-SHA256 webhooks, Postgres upsert sink, Slack HITL & usage metering tests
 ├── .dockerignore
 ├── .env.example                     # Sample environment variables (SQLite dev + Prod JWT/OIDC/TLS)
 ├── AGENTS.md                        # Repository engineering standards & Definition of Done
@@ -298,5 +310,6 @@ make seed      # generates 10,000 dirty enterprise records -> data/enterprise_ev
 └── README.md
 ```
 
+- **Commercial Pitch, Pricing & Security One-Pager:** [docs/COMMERCIAL_PITCH.md](docs/COMMERCIAL_PITCH.md)
 - **Architecture & Trade-Off Memo:** [docs/SCOPING_MEMO.md](docs/SCOPING_MEMO.md)
 - **Production Operations Runbook:** [docs/RUNBOOK.md](docs/RUNBOOK.md)

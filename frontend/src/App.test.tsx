@@ -228,8 +228,142 @@ describe("Ops Control Plane E2E Flows", () => {
               financial_escalation_threshold_inr: 50000,
               llm_provider: "heuristic",
               erp_webhook_url: null,
+              sink_type: "webhook",
+              webhook_signing_secret: "whsec_demo_secret_123",
+              target_postgres_dsn: null,
+              has_target_postgres_dsn: false,
+              target_table_name: "synced_work_orders",
+              slack_alert_webhook_url: "https://hooks.slack.com/services/T00/B00/XYZ",
+              monthly_event_quota: 10000,
               updated_at: "2026-12-12T10:00:00+00:00",
             }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.endsWith("/tenant/usage") && method === "GET") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              tenant_id: "coldchain_west",
+              billing_month: "2026-12",
+              events_ingested: 42,
+              events_quarantined: 3,
+              ai_extractions: 40,
+              erp_dispatches: 38,
+              monthly_event_quota: 10000,
+              utilization_pct: 0.42,
+              updated_at: "2026-12-12T10:00:00+00:00",
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.endsWith("/tenant/schemas") && method === "GET") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              active_schema: {
+                id: 1,
+                tenant_id: "coldchain_west",
+                template_key: "warehouse_shrinkage",
+                name: "Warehouse Shrinkage & Inventory Audit",
+                description: "Warehouse shrinkage schema.",
+                json_schema: {},
+                is_active: true,
+                updated_at: "2026-12-12T10:00:00+00:00",
+              },
+              available_templates: [
+                {
+                  template_key: "warehouse_shrinkage",
+                  name: "Warehouse Shrinkage & Inventory Audit",
+                  description: "SKU codes and INR shrinkage impact.",
+                  json_schema: {},
+                },
+                {
+                  template_key: "field_maintenance",
+                  name: "Field Asset Maintenance & CMMS Dispatch",
+                  description: "Asset ID, fault code, and parts required.",
+                  json_schema: {},
+                },
+                {
+                  template_key: "logistics_pod_exception",
+                  name: "Logistics POD Exception & Freight Claims",
+                  description: "AWB ID, carrier name, and freight claim INR.",
+                  json_schema: {},
+                },
+              ],
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.endsWith("/tenant/schemas") && method === "PUT") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              active_schema: {
+                id: 2,
+                tenant_id: "coldchain_west",
+                template_key: "field_maintenance",
+                name: "Field Asset Maintenance & CMMS Dispatch",
+                description: "Asset ID, fault code, and parts required.",
+                json_schema: {},
+                is_active: true,
+                updated_at: "2026-12-12T10:05:00+00:00",
+              },
+              available_templates: [
+                {
+                  template_key: "warehouse_shrinkage",
+                  name: "Warehouse Shrinkage & Inventory Audit",
+                  description: "SKU codes and INR shrinkage impact.",
+                  json_schema: {},
+                },
+                {
+                  template_key: "field_maintenance",
+                  name: "Field Asset Maintenance & CMMS Dispatch",
+                  description: "Asset ID, fault code, and parts required.",
+                  json_schema: {},
+                },
+                {
+                  template_key: "logistics_pod_exception",
+                  name: "Logistics POD Exception & Freight Claims",
+                  description: "AWB ID, carrier name, and freight claim INR.",
+                  json_schema: {},
+                },
+              ],
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.endsWith("/tenant/config/rotate-signing-secret") && method === "POST") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              tenant_id: "coldchain_west",
+              display_name: "Cold-Chain West",
+              auto_approve_confidence: 0.85,
+              financial_escalation_threshold_inr: 50000,
+              llm_provider: "heuristic",
+              erp_webhook_url: null,
+              sink_type: "webhook",
+              webhook_signing_secret: "whsec_rotated_secret_999",
+              target_postgres_dsn: null,
+              has_target_postgres_dsn: false,
+              target_table_name: "synced_work_orders",
+              slack_alert_webhook_url: null,
+              monthly_event_quota: 10000,
+              updated_at: "2026-12-12T10:06:00+00:00",
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.endsWith("/tenant/test-alert") && method === "POST") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ delivered: true, detail: "Test alert delivered" }),
             { status: 200 }
           )
         );
@@ -398,9 +532,29 @@ describe("Ops Control Plane E2E Flows", () => {
     await waitFor(() =>
       expect(screen.getByLabelText("Financial Escalation Threshold (INR)")).toHaveValue(50000)
     );
+    expect(screen.getByText(/42 \/ 10000/i)).toBeInTheDocument();
+    expect(screen.getByText(/whsec_demo_secret_123/i)).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", { name: /Activate Field Asset Maintenance & CMMS Dispatch/i })
+    );
+    await waitFor(() =>
+      expect(screen.getByText(/Active extraction template switched/i)).toBeInTheDocument()
+    );
+
+    await user.click(screen.getByRole("button", { name: /Rotate Secret/i }));
+    await waitFor(() =>
+      expect(screen.getByText(/whsec_rotated_secret_999/i)).toBeInTheDocument()
+    );
+
+    await user.click(screen.getByRole("button", { name: /Send Test Alert/i }));
+    await waitFor(() =>
+      expect(screen.getByText(/Test alert delivered/i)).toBeInTheDocument()
+    );
+
     await user.click(screen.getByRole("button", { name: /Save Workspace Policy/i }));
     await waitFor(() =>
-      expect(screen.getByText(/Workspace extraction policy saved/i)).toBeInTheDocument()
+      expect(screen.getByText(/Workspace extraction & sink policy saved/i)).toBeInTheDocument()
     );
 
     await user.type(screen.getByLabelText("New API key label"), "dock-scanner");
