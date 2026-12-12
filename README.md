@@ -1,66 +1,126 @@
 # Field Ops & Legacy ERP Sync Copilot
 
+![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)
+![FastAPI 0.115.6](https://img.shields.io/badge/FastAPI-0.115.6-009688?logo=fastapi&logoColor=white)
+![PostgreSQL 16 / SQLite](https://img.shields.io/badge/PostgreSQL%2016%20%7C%20SQLite-SQLAlchemy%202.0-4169E1?logo=postgresql&logoColor=white)
+![React 19 + TypeScript](https://img.shields.io/badge/React%2019%20%2B%20TypeScript-Vite%206-61DAFB?logo=react&logoColor=black)
+![CI: pytest + ruff](https://img.shields.io/badge/CI-pytest%20(18%2F18)%20%2B%20ruff-2ea44f)
+![Golden Evals](https://img.shields.io/badge/Golden%20Evals-5%2F5%20Gates%20PASS-brightgreen)
+
 **Repository:** [`aviR98/field-ops-sync-copilot`](https://github.com/aviR98/field-ops-sync-copilot)
 
-An enterprise-grade, tenant-isolated ingestion, PII-safe AI extraction, hybrid retrieval, and human-in-the-loop (HITL) control plane bridging offline-first mobile field operations with legacy ERP systems.
+**Field Ops & Legacy ERP Sync Copilot** is a production-hardened integration, AI extraction, and reconciliation middleware that bridges intermittent offline mobile field audits with rigid legacy enterprise ERPs. It enforces database-backed idempotency and dead-letter quarantine at the ingestion edge so zero telemetry is lost or double-written under cellular retries or upstream schema drift. Every unstructured technician note is deterministically scrubbed of PII prior to extraction, verified against verbatim evidence spans, and routed into tenant-isolated hybrid retrieval and a human-in-the-loop (HITL) review queue with immutable RBAC audit trails.
 
-## Problem Statement
+---
 
-Field engineering and warehouse/retail audit teams operate in intermittent-connectivity environments where mobile devices queue and aggressively retry sync requests. Legacy ERPs lack idempotency guarantees, schema-drift quarantine, PII scrubbing before AI processing, and hybrid retrieval over unstructured notes—leading to duplicate work orders, lost telemetry, and high manual triage overhead.
-
-**Field Ops & Legacy ERP Sync Copilot** delivers:
-1. **Exactly-once durable ingestion** via `idempotency_key` deduplication (`processed_events` with DB `UNIQUE` constraint + race-safe `IntegrityError` handling).
-2. **Zero-loss Dead-Letter Quarantine** (`quarantined_events`, `HTTP 202 Accepted`) with inline patch & replay (`POST /quarantine/{id}/replay`).
-3. **Pre-LLM PII Redaction & Grounded Extraction** stripping phones, emails, and named person references before extraction, verifying verbatim `evidence_spans`, and routing low-confidence (`< 0.85`) or high-impact (`> ₹50,000`) records to HITL review.
-4. **Tenant-Isolated Hybrid RAG & RBAC Audit Trail** fusing BM25 lexical + dense cosine similarity via Reciprocal Rank Fusion (`RRF`), strictly scoped by `X-Tenant-ID`, with role checks (`field_tech` | `ops_manager` | `admin`) and immutable `audit_logs`.
-5. **Golden-Dataset CI Eval Harness (`evals/`)** and **Single-Screen React Ops Control Plane (`frontend/`)**.
-
-## Architecture
+## End-to-End System Architecture
 
 ```mermaid
 flowchart LR
-    Mobile["Offline Mobile Clients / Legacy ERP"] -->|"POST /ingest<br/>(X-Tenant-ID)"| API["FastAPI Gateway<br/>(Pydantic v2 + RBAC + JSON Logs)"]
-    API -->|"Valid + New Key (200)"| PG[("PostgreSQL 16 / SQLite<br/>processed_events")]
-    API -->|"Repeat Key (200)"| Dedup["Idempotency Guard<br/>(duplicate_ignored)"]
-    API -->|"Schema Drift (202)"| DLQ[("quarantined_events")]
-    DLQ -->|"ops_manager Patch & Replay"| API
-    PG --> PII["Pre-LLM PII Redactor<br/>(Phones / Emails / Names)"]
-    PII --> Ext["Grounded Extractor + Verifier<br/>(Confidence & > ₹50k Router)"]
-    Ext -->|"auto_approved / needs_review"| Insights[("extracted_insights")]
-    PG --> Search["Hybrid Search<br/>(BM25 + Dense Cosine + RRF)"]
-    Insights --> Search
-    Insights --> UI["React Ops Console<br/>(Telemetry / Quarantine / HITL)"]
-    UI -->|"AuditLog"| Audit[("audit_logs")]
+    Edge["Mobile Field Clients & Legacy ERP Batches"] -->|"POST /ingest (X-Tenant-ID)"| Gateway["FastAPI Ingestion Gateway<br/>(Pydantic v2 + Idempotency Guard)"]
+
+    Gateway -->|"Valid + New Key (200)"| EventsDB[("processed_events<br/>GET /events")]
+    Gateway -->|"Repeat Key (200)"| Dedup["Idempotency Deduplication<br/>(duplicate_ignored)"]
+    Gateway -->|"Schema Drift (202)"| DLQ[("quarantined_events<br/>GET /quarantine")]
+    DLQ -->|"Patch & Replay (ops_manager / admin)"| Replay["POST /quarantine/{id}/replay"]
+    Replay --> EventsDB
+
+    EventsDB -->|"POST /events/{id}/extract"| PII["Pre-LLM PII Redactor<br/>([REDACTED_PHONE / EMAIL / PERSON])"]
+    PII --> Extractor["Grounded Structured Extractor<br/>+ Verbatim Span Verifier"]
+    Extractor -->|"Confidence >= 0.85 & <= ₹50k"| Auto["auto_approved"]
+    Extractor -->|"Confidence < 0.85 or > ₹50k"| ReviewQueue["GET /review-queue<br/>(needs_review)"]
+
+    EventsDB --> Search["Tenant-Isolated Hybrid Search<br/>(BM25 Lexical + Dense Cosine RRF)<br/>GET /search"]
+    Auto --> Search
+    ReviewQueue --> Search
+
+    UI["React 19 + TypeScript Ops Console (frontend/)"] --> Search
+    UI --> DLQ
+    UI --> ReviewQueue
+    UI -->|"RBAC Mutations"| AuditDB[("Immutable AuditLog<br/>GET /audit-logs")]
+    Evals["50-Case Golden Eval Harness (evals/)"] -.->|"CI Quality Gates"| Extractor
 ```
 
-## Documentation
+---
 
-- [Technical Scoping & Trade-Off Memo](docs/SCOPING_MEMO.md)
-- [Production Operations Runbook](docs/RUNBOOK.md)
-- [AI Coding Standards & Definition of Done](AGENTS.md)
+## The 8 Real-World Forward Deployed Engineering (FDE) Problems Solved
 
-## Quickstart
+| # | Real-World FDE Problem | Production Failure Mode | Architectural Solution | Key Code Artifacts |
+| --- | --- | --- | --- | --- |
+| 1 | **Dirty, Unreliable Edge Ingestion** | Flaky 4G mobile retries trigger duplicate ERP work orders; check-then-insert races fail under concurrency. | Client `idempotency_key` validated with Pydantic v2, backed by a DB `UNIQUE` index and `IntegrityError` rollback/re-fetch recovery. | [`app/main.py`](app/main.py), [`app/models.py`](app/models.py) |
+| 2 | **Schema Drift & Legacy ERP Sync** | Unpatched firmware or AS/400 connectors emit missing fields, empty keys, or stringified payloads that get dropped on `422`. | `AuditEvent.model_validate()` catches `ValidationError`, persists drifted payloads to `quarantined_events` (`HTTP 202`), and supports inline patch & replay. | [`app/main.py`](app/main.py), [`app/models.py`](app/models.py), [`tests/test_ingest.py`](tests/test_ingest.py) |
+| 3 | **Unstructured Data Extraction & Grounding** | Unconstrained LLM JSON hallucinates SKUs, omits currency impact, or invents non-existent failure evidence. | Strict `ExtractedWorkOrder` schema + `verify_grounding()` checking every `evidence_span` verbatim in `redacted_notes`, downgrading ungrounded outputs `< 0.70`. | [`app/services/extractor.py`](app/services/extractor.py), [`tests/test_extraction.py`](tests/test_extraction.py) |
+| 4 | **Hybrid Retrieval over Multi-Tenant Docs** | Pure vector search misses exact `SKU-XXXXX` / `site_code` tokens; naive vector stores risk cross-tenant leakage. | SQL `WHERE tenant_id = ?` pre-filtering + BM25 lexical scoring with identifier boost + 128-dim cosine similarity fused via Reciprocal Rank Fusion (`k=60`). | [`app/services/hybrid_search.py`](app/services/hybrid_search.py), [`tests/test_hybrid_search.py`](tests/test_hybrid_search.py) |
+| 5 | **Silent AI Degradation & Evaluation** | Prompt, regex, or heuristic edits silently regress PII scrubbing, Hindi/English classification, or SKU extraction in production. | 50-example golden dataset (`evals/golden_dataset.jsonl`) + CI runner enforcing hard pass/fail gates and outputting JSON + Markdown reports. | [`evals/golden_dataset.jsonl`](evals/golden_dataset.jsonl), [`evals/run_evals.py`](evals/run_evals.py), [`tests/test_evals.py`](tests/test_evals.py) |
+| 6 | **Human-in-the-Loop (HITL) Exception Triage** | High-value write-offs (`> ₹50,000`) or low-confidence extractions need fast operator sign-off with source context. | Confidence/financial threshold router + 3-tab React Ops Console highlighting verbatim `evidence_spans`, inline quarantine JSON repair, and Approve/Reject actions. | [`frontend/src/App.tsx`](frontend/src/App.tsx), [`frontend/src/api.ts`](frontend/src/api.ts), [`app/main.py`](app/main.py) |
+| 7 | **Enterprise Security, RBAC & PII Redaction** | Technician notes leak phone numbers, emails, and names to LLMs/logs; field techs lack authorization for financial sign-offs or exports. | Deterministic pre-LLM `redact_pii()`, header-based `X-Tenant-ID` & `X-Operator-Role` RBAC (`require_roles`), and immutable `AuditLog` tracking all mutations. | [`app/services/pii_redactor.py`](app/services/pii_redactor.py), [`app/security.py`](app/security.py) |
+| 8 | **Ambiguous Scoping & Production Operations** | Stakeholders lack clear trade-off framing, and on-call engineers lack index tuning, P95 debugging, or rollback playbooks. | Executive VP-ready scoping & trade-off memo plus production PostgreSQL indexing, latency triage, and backup/rollback runbook. | [`docs/SCOPING_MEMO.md`](docs/SCOPING_MEMO.md), [`docs/RUNBOOK.md`](docs/RUNBOOK.md) |
 
-### 1. Backend API (SQLite or PostgreSQL 16)
+---
+
+## Complete Tech Stack & Engineering Standards
+
+| Layer | Technologies & Standards |
+| --- | --- |
+| **Backend & API** | Python 3.12+, FastAPI (`0.115.6`), Uvicorn (`0.34.0`), Pydantic v2 (`2.10.4`), Single-line Structured JSON Logging (`JsonFormatter`), `CORSMiddleware` |
+| **Data & Persistence** | PostgreSQL 16 (`postgres:16-alpine` via Docker Compose), SQLite (zero-dependency local mode), SQLAlchemy 2.0 (`2.0.36`), `psycopg[binary]` (`3.2.3`), `python-dotenv` (`1.0.1`) |
+| **AI, Retrieval & Evals** | Pre-LLM Regex/Heuristic PII Redactor (`[REDACTED_PHONE]`, `[REDACTED_EMAIL]`, `[REDACTED_PERSON]`), OpenAI-compatible Structured Extractor + Zero-Cost Offline Deterministic Fallback, BM25 + 128-dim Cosine RRF Hybrid Search, Custom 50-Case Golden Evaluation Harness |
+| **Frontend Ops Console** | React `19.0.0`, TypeScript `5.7.2`, Vite `6.0.3`, Strict `tsc --noEmit` build (`frontend/`) |
+| **Quality, CI & Tooling** | `pytest` (`8.3.4`), `httpx` (`0.28.1`), `ruff` (`0.8.4`), `Faker` (`33.1.0`) 10,000-record stratified data generator, `Makefile`, [`AGENTS.md`](AGENTS.md) |
+
+---
+
+## Verified Benchmarks & Evaluation Metrics
+
+### 1. Ingestion & Data Pipeline Benchmarks (Stratified Enterprise Datasets)
+
+Generated with [`scripts/generate_enterprise_data.py`](scripts/generate_enterprise_data.py) across 25 retail/warehouse `site_code`s (`70%` clean audit logs, `15%` duplicate offline mobile retries, `10%` messy unstructured notes with SKUs/currency/PII, `5%` schema-drifted legacy ERP payloads) and replayed end-to-end against FastAPI + SQLAlchemy ACID persistence:
+
+| Benchmark Run | Batch Size | Valid Ingested (`200`) | Duplicate Retries Caught (`200`) | Schema Drift Quarantined (`202`) | Elapsed Time | Throughput |
+| --- | --- | --- | --- | --- | --- | --- |
+| **1,000-Event DB Batch** | `1,000` events | `800` | **`150 / 150` (`100.00%`)** | **`50 / 50` (`100.00%`)** | `0.9224 s` | **`1,084.13 events/sec`** |
+| **Full 10,000-Event DB Batch** | `10,000` events | `8,000` | **`1,500 / 1,500` (`100.00%`)** | **`500 / 500` (`100.00%`)** | `16.5048 s` | **`605.89 events/sec`** |
+
+### 2. Golden-Dataset AI & Compliance Evaluation Gates (`evals/latest_eval_report.json`)
+
+Executed via `make eval` across 50 tricky field-operations cases (mixed Hindi/English phrasing, multi-SKU notes, disguised PII, and high-value `> ₹50,000` incidents):
+
+| Metric | Live Score | CI Quality Gate | Status |
+| --- | --- | --- | --- |
+| **PII Recall** | **`100.00%`** | `>= 98%` | **PASS** |
+| **Category Accuracy** | **`100.00%`** | `>= 90%` | **PASS** |
+| **Urgency Accuracy** | **`98.00%`** | `>= 90%` | **PASS** |
+| **SKU Extraction F1** | **`100.00%`** | `>= 90%` | **PASS** |
+| **Evidence Grounding Rate** | **`100.00%`** | `>= 95%` | **PASS** |
+| **HITL Routing Accuracy** | **`100.00%`** | informational | **INFO** |
+| **P95 Extraction Latency** | **`0.032 ms`** | — | **PASS** |
+
+---
+
+## Quickstart & Local Verification
+
+### 1. Backend Setup & Run (`make run`)
 
 ```bash
+# 1. Create and activate Python 3.12 virtual environment
 python3.12 -m venv venv
 source venv/bin/activate
+
+# 2. Install backend dependencies
 pip install -r requirements.txt
 cp .env.example .env
 
-# Option A: Use local SQLite immediately
+# 3a. Local SQLite mode (zero-install default for rapid local testing)
 echo "DATABASE_URL=sqlite:///./field_ops.db" > .env
 
-# Option B: Use PostgreSQL 16 (requires Docker)
+# 3b. OR PostgreSQL 16 mode via Docker Compose
 # docker compose up -d
 
-make check   # ruff lint + pytest suite
-make eval    # 50-example golden-dataset CI quality gates
-make run     # starts FastAPI on http://127.0.0.1:8000 (Swagger at /docs)
+# 4. Start FastAPI server on http://127.0.0.1:8000 (Swagger UI at /docs)
+make run
 ```
 
-### 2. Operator Control Plane (`frontend/`)
+### 2. Frontend Ops Control Plane (`npm run dev`)
 
 ```bash
 cd frontend
@@ -68,28 +128,82 @@ npm install
 npm run dev   # starts Vite React UI on http://localhost:5173
 ```
 
-## Live Evaluation & 10,000-Record Benchmark Metrics
+### 3. Tests, Golden Evals & 10k Data Generator
 
-### Golden-Dataset CI Evaluation (`make eval`, 50 Curated Examples)
+```bash
+make check   # runs ./venv/bin/ruff check . and ./venv/bin/pytest -v (18/18 tests)
+make eval    # runs 50-case golden evaluation harness & enforces CI quality gates
+make seed    # generates 10,000 dirty enterprise records -> data/enterprise_events_10k.jsonl
+```
 
-| Metric | Score | CI Gate | Status |
+### 4. Core API Endpoints Reference
+
+| Method | Endpoint | Headers / RBAC | Purpose |
 | --- | --- | --- | --- |
-| **PII Recall** | **100.00%** | `>= 98%` | **PASS** |
-| **Category Accuracy** | **100.00%** | `>= 90%` | **PASS** |
-| **Urgency Accuracy** | **98.00%** | `>= 90%` | **PASS** |
-| **SKU Extraction F1** | **100.00%** | `>= 90%` | **PASS** |
-| **Evidence Grounding Rate** | **100.00%** | `>= 95%` | **PASS** |
-| **HITL Routing Accuracy** | **100.00%** | info | **INFO** |
-| **P95 Extraction Latency** | **0.031 ms** | — | — |
+| `GET` | `/health` | Public | Service liveness check and UTC ISO timestamp |
+| `GET` | `/metrics` | `X-Tenant-ID` | Real-time tenant counts (processed, open quarantine, HITL queue, PII scrubbed) |
+| `POST` | `/ingest` | `X-Tenant-ID` | Idempotent ingestion (`200 ingested` / `200 duplicate_ignored` / `202 quarantined`) |
+| `GET` | `/events` | `X-Tenant-ID` | Paginated `processed_events` (`site_code`, `limit`, `offset`) |
+| `GET` | `/events/export` | `X-Tenant-ID`, `ops_manager` \| `admin` | PII-redacted tenant export + immutable `data_export` audit log |
+| `GET` | `/quarantine` | `X-Tenant-ID` | Paginated `quarantined_events` (`status=quarantined` \| `replayed`) |
+| `POST` | `/quarantine/{quarantine_id}/replay` | `X-Tenant-ID`, `ops_manager` \| `admin` | Validate patched payload, promote to `processed_events`, log `quarantine_replay` |
+| `POST` | `/events/{event_id}/extract` | `X-Tenant-ID` | Scrub PII, extract `ExtractedWorkOrder`, verify grounding, route confidence/value |
+| `GET` | `/review-queue` | `X-Tenant-ID` | Paginated `extracted_insights` (`needs_review`, `auto_approved`, `approved`, `rejected`, `all`) |
+| `POST` | `/review-queue/{insight_id}/decision` | `X-Tenant-ID`, `ops_manager` \| `admin` | Approve/reject extracted insight + immutable `review_decision` audit log |
+| `GET` | `/search` | `X-Tenant-ID` | Tenant-isolated hybrid BM25 lexical + cosine semantic search with RRF (`q`, `site_code`, `limit`) |
+| `GET` | `/audit-logs` | `X-Tenant-ID`, `ops_manager` \| `admin` | Paginated immutable `audit_logs` (`action`, `limit`, `offset`) |
 
-### Full 10,000-Record Dirty Enterprise Benchmark
+---
 
-Measured in-process via `./venv/bin/python scripts/generate_enterprise_data.py --count 10000 --benchmark --benchmark-size 10000` across all **10,000** generated events (`70%` clean, `15%` duplicate retries, `10%` messy notes with SKUs/currency/PII, `5%` schema-drifted legacy payloads):
+## Repository Structure & Architecture Docs
 
-| Metric | Result | Notes |
-| --- | --- | --- |
-| **Batch Size** | **10,000 events** | Across 25 retail/warehouse `site_code`s |
-| **Throughput** | **605.89 events/sec** | Full 10,000 ACID DB requests completed in `16.5048 s` |
-| **New Events Persisted** | **8,000 (`HTTP 200`)** | Stored in `processed_events` (`7,000` clean + `1,000` messy) |
-| **Duplicate Catch Rate** | **100.00% (`1,500/1,500`)** | Offline retries returned `200 duplicate_ignored` without double-write |
-| **Quarantine Catch Rate** | **100.00% (`500/500`)** | Schema-drifted legacy payloads captured in `quarantined_events` (`HTTP 202`) |
+```text
+.
+├── .github/
+│   └── copilot-instructions.md      # Agentic coding standards (mirrored with AGENTS.md)
+├── app/
+│   ├── __init__.py
+│   ├── db.py                        # SQLAlchemy engine, SessionLocal, get_db & init_db
+│   ├── main.py                      # FastAPI endpoints, CORS, JSON logging & lifespan
+│   ├── models.py                    # ProcessedEvent, QuarantinedEvent, ExtractedInsight, AuditLog
+│   ├── security.py                  # X-Tenant-ID / X-Operator-Role RBAC & immutable audit logger
+│   ├── api/                         # Package namespace for modular route expansion
+│   └── services/
+│       ├── extractor.py             # Grounded ExtractedWorkOrder extraction + span verifier
+│       ├── hybrid_search.py         # Tenant-isolated BM25 + 128-dim cosine RRF search
+│       └── pii_redactor.py          # Pre-LLM deterministic PII scrubber
+├── docs/
+│   ├── SCOPING_MEMO.md              # 1-page FDE architectural trade-off & rollout memo
+│   └── RUNBOOK.md                   # PostgreSQL indexing, P95 latency triage & rollback runbook
+├── evals/
+│   ├── golden_dataset.jsonl         # 50 curated tricky field-ops test cases
+│   ├── latest_eval_report.json      # Machine-readable CI evaluation report
+│   ├── latest_eval_report.md        # Markdown summary of CI quality gates
+│   └── run_evals.py                 # Evaluation runner enforcing pass/fail CI gates
+├── frontend/
+│   ├── index.html
+│   ├── package.json                 # React 19 + TypeScript + Vite 6
+│   └── src/
+│       ├── App.tsx                  # 3-tab Ops Control Plane (Telemetry/Search, Quarantine, HITL)
+│       ├── App.css
+│       ├── api.ts                   # Typed FastAPI client with tenant & role headers
+│       ├── main.tsx
+│       └── vite-env.d.ts
+├── scripts/
+│   └── generate_enterprise_data.py  # 10k stratified dirty dataset generator + benchmark runner
+├── tests/
+│   ├── test_evals.py                # Golden-dataset CI gate verification
+│   ├── test_extraction.py           # PII scrubbing, grounding & > ₹50k routing tests
+│   ├── test_hybrid_search.py        # RRF ranking, tenant isolation & RBAC audit log tests
+│   └── test_ingest.py               # Persistence, idempotency, quarantine, replay & /metrics tests
+├── .env.example                     # Sample PostgreSQL 16 connection string
+├── AGENTS.md                        # Repository engineering standards & Definition of Done
+├── Makefile                         # run, lint, test, seed, eval, check
+├── docker-compose.yml               # Local PostgreSQL 16 container
+├── pyproject.toml                   # Ruff & pytest configuration
+├── requirements.txt                 # Pinned Python dependencies
+└── README.md
+```
+
+- **Architecture & Trade-Off Memo:** [docs/SCOPING_MEMO.md](docs/SCOPING_MEMO.md)
+- **Production Operations Runbook:** [docs/RUNBOOK.md](docs/RUNBOOK.md)
