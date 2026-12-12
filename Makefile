@@ -1,4 +1,4 @@
-.PHONY: run lint test seed eval migrate check
+.PHONY: run lint test seed eval migrate ui-test check
 
 run:
 	./venv/bin/uvicorn app.main:app --reload
@@ -17,5 +17,8 @@ eval:
 
 migrate:
 	./venv/bin/alembic upgrade head
+
+ui-test:
+	cd frontend && npm test
 
 check: lint test

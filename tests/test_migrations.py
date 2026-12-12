@@ -10,7 +10,7 @@ from app.db import create_sqlalchemy_engine
 
 
 def test_alembic_upgrade_and_downgrade_lifecycle(tmp_path: Path) -> None:
-    """Alembic upgrade head creates all 4 tables and downgrade base removes them."""
+    """Alembic upgrade head creates all 5 tables + embedding column, downgrade removes them."""
     db_path = tmp_path / "alembic_test.db"
     db_url = f"sqlite:///{db_path}"
 
@@ -20,14 +20,18 @@ def test_alembic_upgrade_and_downgrade_lifecycle(tmp_path: Path) -> None:
     command.upgrade(alembic_cfg, "head")
     engine = create_sqlalchemy_engine(db_url)
     try:
-        tables = set(inspect(engine).get_table_names())
+        inspector = inspect(engine)
+        tables = set(inspector.get_table_names())
         assert {
             "processed_events",
             "quarantined_events",
             "extracted_insights",
             "audit_logs",
+            "erp_sync_outbox",
             "alembic_version",
         }.issubset(tables)
+        processed_cols = {col["name"] for col in inspector.get_columns("processed_events")}
+        assert "embedding" in processed_cols
     finally:
         engine.dispose()
 
@@ -39,5 +43,6 @@ def test_alembic_upgrade_and_downgrade_lifecycle(tmp_path: Path) -> None:
         assert "quarantined_events" not in remaining
         assert "extracted_insights" not in remaining
         assert "audit_logs" not in remaining
+        assert "erp_sync_outbox" not in remaining
     finally:
         engine_after.dispose()

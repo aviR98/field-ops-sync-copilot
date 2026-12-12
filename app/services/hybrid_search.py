@@ -7,7 +7,7 @@ from collections import Counter
 from typing import Any
 
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from app.models import ExtractedInsight, ProcessedEvent
@@ -196,6 +196,106 @@ def _build_searchable_text(
     return " ".join(parts), snippet
 
 
+def compute_event_embedding(
+    site_code: str,
+    device_id: str,
+    raw_notes: str,
+    payload: dict[str, Any] | None = None,
+) -> list[float]:
+    """Compute a PII-scrubbed 128-dim embedding for durable storage on ProcessedEvent."""
+    redacted_notes = redact_pii(raw_notes).redacted_text
+    parts: list[str] = [site_code, device_id, redacted_notes]
+    if isinstance(payload, dict):
+        for key in ("sku", "sku_code", "part_number", "category"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                parts.append(val.strip())
+    return embed_text(" ".join(parts))
+
+
+def _postgres_hybrid_search(
+    db: Session,
+    tenant_id: str,
+    cleaned_query: str,
+    query_vec: list[float],
+    site_code: str | None,
+    limit: int,
+) -> list[HybridSearchHit]:
+    """Execute native Postgres pgvector cosine + tsvector full-text search fused with RRF."""
+    candidate_k = max(limit * 4, 40)
+    tsv = func.to_tsvector(
+        "english",
+        func.concat_ws(
+            " ",
+            ProcessedEvent.site_code,
+            ProcessedEvent.device_id,
+            ProcessedEvent.raw_notes,
+        ),
+    )
+    tsq = func.plainto_tsquery("english", cleaned_query)
+    lex_expr = func.ts_rank_cd(tsv, tsq)
+    sem_expr = 1.0 - ProcessedEvent.embedding.cosine_distance(query_vec)
+
+    lex_stmt = (
+        select(ProcessedEvent, ExtractedInsight, lex_expr.label("lex_score"))
+        .outerjoin(ExtractedInsight, ExtractedInsight.event_id == ProcessedEvent.id)
+        .where(ProcessedEvent.tenant_id == tenant_id, tsv.op("@@")(tsq))
+    )
+    sem_stmt = (
+        select(ProcessedEvent, ExtractedInsight, sem_expr.label("sem_score"))
+        .outerjoin(ExtractedInsight, ExtractedInsight.event_id == ProcessedEvent.id)
+        .where(ProcessedEvent.tenant_id == tenant_id, ProcessedEvent.embedding.is_not(None))
+    )
+    if site_code is not None:
+        lex_stmt = lex_stmt.where(ProcessedEvent.site_code == site_code)
+        sem_stmt = sem_stmt.where(ProcessedEvent.site_code == site_code)
+
+    lex_rows = db.execute(lex_stmt.order_by(text("lex_score DESC")).limit(candidate_k)).all()
+    sem_rows = db.execute(
+        sem_stmt.order_by(ProcessedEvent.embedding.cosine_distance(query_vec)).limit(candidate_k)
+    ).all()
+
+    by_id: dict[int, dict[str, Any]] = {}
+    for rank, (ev, ins, score) in enumerate(lex_rows, start=1):
+        _, snippet = _build_searchable_text(ev, ins)
+        entry = by_id.setdefault(
+            ev.id,
+            {"event": ev, "snippet": snippet, "lex": 0.0, "sem": 0.0, "rrf": 0.0},
+        )
+        entry["lex"] = round(float(score or 0.0), 6)
+        entry["rrf"] += 1.0 / (RRF_K + rank)
+
+    for rank, (ev, ins, score) in enumerate(sem_rows, start=1):
+        sem_val = max(0.0, min(1.0, float(score or 0.0)))
+        if sem_val <= 0.05:
+            continue
+        _, snippet = _build_searchable_text(ev, ins)
+        entry = by_id.setdefault(
+            ev.id,
+            {"event": ev, "snippet": snippet, "lex": 0.0, "sem": 0.0, "rrf": 0.0},
+        )
+        entry["sem"] = round(sem_val, 6)
+        entry["rrf"] += 1.0 / (RRF_K + rank)
+
+    hits = [
+        HybridSearchHit(
+            event_id=entry["event"].id,
+            tenant_id=entry["event"].tenant_id,
+            idempotency_key=entry["event"].idempotency_key,
+            site_code=entry["event"].site_code,
+            device_id=entry["event"].device_id,
+            lexical_score=entry["lex"],
+            semantic_score=entry["sem"],
+            rrf_score=round(entry["rrf"], 6),
+            redacted_snippet=entry["snippet"],
+        )
+        for entry in by_id.values()
+        if entry["rrf"] > 0.0
+    ]
+    hits.sort(key=lambda h: (h.rrf_score, h.lexical_score, h.semantic_score), reverse=True)
+    return hits[:limit]
+
+
 def hybrid_search(
     db: Session,
     tenant_id: str,
@@ -203,10 +303,21 @@ def hybrid_search(
     site_code: str | None = None,
     limit: int = 10,
 ) -> list[HybridSearchHit]:
-    """Run tenant-isolated BM25 lexical + semantic cosine search fused with RRF."""
+    """Run tenant-isolated hybrid retrieval (pgvector on Postgres, BM25+cosine on SQLite)."""
     cleaned_query = query.strip()
     if not cleaned_query:
         return []
+
+    query_vec = embed_text(cleaned_query)
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        return _postgres_hybrid_search(
+            db=db,
+            tenant_id=tenant_id,
+            cleaned_query=cleaned_query,
+            query_vec=query_vec,
+            site_code=site_code,
+            limit=limit,
+        )
 
     stmt = (
         select(ProcessedEvent, ExtractedInsight)
@@ -222,7 +333,6 @@ def hybrid_search(
 
     query_tokens = _tokenize(cleaned_query)
     query_identifiers = {m.lower() for m in IDENTIFIER_PATTERN.findall(cleaned_query)}
-    query_vec = embed_text(cleaned_query)
 
     docs: list[tuple[ProcessedEvent, str, str, list[str], Counter[str]]] = []
     doc_freq: Counter[str] = Counter()
@@ -260,7 +370,8 @@ def hybrid_search(
         if event.site_code.lower() in cleaned_query.lower():
             lex_score += 3.0
 
-        sem_score = cosine_similarity(query_vec, embed_text(search_text))
+        doc_vec = event.embedding if event.embedding else embed_text(search_text)
+        sem_score = cosine_similarity(query_vec, doc_vec)
         scored.append(
             {
                 "event": event,

@@ -26,14 +26,51 @@ jobs:
       - name: Lint with Ruff
         run: ruff check .
 
-      - name: Run pytest suite (including Alembic migration test)
+      - name: Run pytest suite (JWT, ERP outbox, Alembic, hybrid RAG)
         run: pytest -v
 
       - name: Enforce Golden-Dataset Evaluation Gates
         run: python evals/run_evals.py
 
+  postgres-pgvector:
+    name: PostgreSQL 16 + pgvector Migration & Hybrid Search Check
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: field_ops
+          POSTGRES_USER: fde_user
+          POSTGRES_PASSWORD: fde_pass
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run Alembic migrations & pgvector hybrid smoke test
+        env:
+          DATABASE_URL: postgresql+psycopg://fde_user:fde_pass@localhost:5432/field_ops
+        run: |
+          alembic upgrade head
+          python -c "from fastapi.testclient import TestClient; from app.main import app; c = TestClient(app); assert c.post('/ingest', json={'idempotency_key':'ci-pg-1','device_id':'z1','site_code':'BLR-WH-01','raw_notes':'Freezer compressor outage SKU-12345'}).status_code == 200; assert c.get('/search', params={'q':'compressor SKU-12345'}).json()['total'] == 1"
+
   frontend:
-    name: Frontend Typecheck & Production Build
+    name: Frontend UI E2E Tests & Production Build
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -49,6 +86,9 @@ jobs:
 
       - name: Install Node dependencies
         run: npm ci
+
+      - name: Run Vitest + React Testing Library E2E suite
+        run: npm test
 
       - name: Typecheck & build Vite bundle
         run: npm run build

@@ -1,10 +1,13 @@
-"""SQLAlchemy ORM models for processed field events and dead-letter quarantine."""
+"""SQLAlchemy ORM models for ingestion, quarantine, extraction, audit logs, and ERP outbox."""
 
 from datetime import datetime, timezone
 from typing import Any
 
+from pgvector.sqlalchemy import Vector
 from sqlalchemy import JSON, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy.engine import Dialect
 from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.types import TypeDecorator
 
 from app.db import Base
 
@@ -12,6 +15,35 @@ from app.db import Base
 def utc_now() -> datetime:
     """Return a timezone-aware UTC datetime."""
     return datetime.now(timezone.utc)
+
+
+class EmbeddingVector(TypeDecorator[list[float]]):
+    """Dialect-aware 128-dim vector: pgvector Vector(128) on Postgres, JSON on SQLite."""
+
+    impl = JSON
+    cache_ok = True
+
+    def __init__(self, dim: int = 128) -> None:
+        super().__init__()
+        self.dim = dim
+
+    def load_dialect_impl(self, dialect: Dialect) -> Any:
+        """Use native pgvector type on PostgreSQL and JSON everywhere else."""
+        if dialect.name == "postgresql":
+            return dialect.type_descriptor(Vector(self.dim))
+        return dialect.type_descriptor(JSON())
+
+    def process_bind_param(self, value: list[float] | None, dialect: Dialect) -> Any:
+        """Serialize vector elements as plain Python floats."""
+        if value is None:
+            return None
+        return [float(x) for x in value]
+
+    def process_result_value(self, value: Any, dialect: Dialect) -> list[float] | None:
+        """Normalize pgvector ndarray or JSON list back into list[float]."""
+        if value is None:
+            return None
+        return [float(x) for x in value]
 
 
 class ProcessedEvent(Base):
@@ -36,6 +68,7 @@ class ProcessedEvent(Base):
     site_code: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     raw_notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
     payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    embedding: Mapped[list[float] | None] = mapped_column(EmbeddingVector(128), nullable=True)
     ingested_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -133,3 +166,40 @@ class AuditLog(Base):
         nullable=False,
         default=utc_now,
     )
+
+
+class ErpSyncJob(Base):
+    """Transactional outbox record for outbound legacy ERP work-order synchronization."""
+
+    __tablename__ = "erp_sync_outbox"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    insight_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("extracted_insights.id", ondelete="CASCADE"),
+        unique=True,
+        index=True,
+        nullable=False,
+    )
+    event_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("processed_events.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    target_system: Mapped[str] = mapped_column(String(64), nullable=False, default="legacy_erp")
+    idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    erp_payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending", index=True)
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    external_erp_ref: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+    )
+    synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

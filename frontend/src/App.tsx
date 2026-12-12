@@ -1,5 +1,6 @@
 import { FormEvent, ReactNode, useCallback, useEffect, useState } from "react";
 import {
+  ErpSyncJobRecord,
   ExtractedInsightRecord,
   HybridSearchHit,
   OperatorHeaders,
@@ -7,17 +8,20 @@ import {
   ProcessedEventRecord,
   QuarantinedEventRecord,
   TenantMetrics,
+  dispatchErpOutbox,
   extractEvent,
+  fetchErpOutbox,
   fetchEvents,
   fetchMetrics,
   fetchQuarantine,
   fetchReviewQueue,
+  mintDevToken,
   replayQuarantine,
   runHybridSearch,
   submitReviewDecision,
 } from "./api.ts";
 
-type ActiveTab = "telemetry" | "quarantine" | "review";
+type ActiveTab = "telemetry" | "quarantine" | "review" | "erp";
 
 function renderHighlightedEvidence(text: string, spans: string[]): ReactNode {
   const validSpans = spans.filter((s) => s.length > 0 && text.includes(s));
@@ -42,6 +46,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("telemetry");
   const [tenantId, setTenantId] = useState("default_tenant");
   const [role, setRole] = useState<OperatorRole>("ops_manager");
+  const [bearerToken, setBearerToken] = useState("");
 
   const [metrics, setMetrics] = useState<TenantMetrics | null>(null);
   const [events, setEvents] = useState<ProcessedEventRecord[]>([]);
@@ -52,23 +57,25 @@ export default function App() {
   const [patchDrafts, setPatchDrafts] = useState<Record<number, string>>({});
 
   const [reviewItems, setReviewItems] = useState<ExtractedInsightRecord[]>([]);
+  const [erpJobs, setErpJobs] = useState<ErpSyncJobRecord[]>([]);
   const [banner, setBanner] = useState<{ kind: "info" | "error"; text: string } | null>(null);
 
-  const ctx: OperatorHeaders = { tenantId, role };
-
   const refreshAll = useCallback(async () => {
+    const ctx: OperatorHeaders = { tenantId, role, bearerToken };
     try {
-      setBanner(null);
-      const [m, ev, q, rq] = await Promise.all([
+      setBanner((prev) => (prev?.kind === "error" ? null : prev));
+      const [m, ev, q, rq, erp] = await Promise.all([
         fetchMetrics(ctx),
         fetchEvents(ctx),
         fetchQuarantine(ctx),
         fetchReviewQueue(ctx, "needs_review"),
+        fetchErpOutbox(ctx),
       ]);
       setMetrics(m);
       setEvents(ev.items);
       setQuarantineItems(q.items);
       setReviewItems(rq.items);
+      setErpJobs(erp.items);
       setPatchDrafts((prev) => {
         const next = { ...prev };
         for (const item of q.items) {
@@ -84,11 +91,13 @@ export default function App() {
         text: err instanceof Error ? err.message : "Failed to load control plane data.",
       });
     }
-  }, [tenantId, role]);
+  }, [tenantId, role, bearerToken]);
 
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
+
+  const ctx: OperatorHeaders = { tenantId, role, bearerToken };
 
   async function handleSearch(e: FormEvent) {
     e.preventDefault();
@@ -157,13 +166,45 @@ export default function App() {
     }
   }
 
+  async function handleDispatchErp() {
+    try {
+      const summary = await dispatchErpOutbox(ctx);
+      setBanner({
+        kind: "info",
+        text: `ERP dispatch complete: synced=${summary.synced}, retried=${summary.retried}, circuit=${summary.circuit_state}.`,
+      });
+      await refreshAll();
+    } catch (err) {
+      setBanner({
+        kind: "error",
+        text: err instanceof Error ? err.message : "ERP dispatch failed.",
+      });
+    }
+  }
+
+  async function handleMintJwt() {
+    try {
+      const res = await mintDevToken(ctx);
+      setBearerToken(res.access_token);
+      setBanner({
+        kind: "info",
+        text: `Signed JWT issued for tenant=${tenantId}, role=${role}.`,
+      });
+    } catch (err) {
+      setBanner({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Failed to mint dev JWT.",
+      });
+    }
+  }
+
   return (
     <div className="shell">
       <header className="topbar">
         <div>
           <h1>Field Ops &amp; Legacy ERP Sync Copilot</h1>
           <p className="subtitle">
-            Idempotent Ingestion · Dead-Letter Quarantine · PII-Safe HITL Control Plane
+            Idempotent Ingestion · Dead-Letter Quarantine · PII-Safe HITL &amp; ERP Outbox
           </p>
         </div>
         <div className="controls">
@@ -187,6 +228,9 @@ export default function App() {
               <option value="admin">admin</option>
             </select>
           </label>
+          <button className="secondary" type="button" onClick={() => void handleMintJwt()}>
+            Use JWT
+          </button>
           <button className="secondary" type="button" onClick={() => void refreshAll()}>
             Refresh
           </button>
@@ -215,6 +259,13 @@ export default function App() {
         >
           HITL Review Queue ({metrics?.insights_needs_review_total ?? 0})
         </button>
+        <button
+          type="button"
+          className={`tab ${activeTab === "erp" ? "active" : ""}`}
+          onClick={() => setActiveTab("erp")}
+        >
+          ERP Sync Outbox ({metrics?.erp_pending_total ?? 0})
+        </button>
       </nav>
 
       {banner && <div className={`banner ${banner.kind}`}>{banner.text}</div>}
@@ -235,8 +286,12 @@ export default function App() {
               <div className="metric-value">{metrics?.insights_needs_review_total ?? 0}</div>
             </div>
             <div className="card">
-              <div className="metric-label">PII Entities Scrubbed</div>
+              <div className="metric-label">PII Scrubbed</div>
               <div className="metric-value">{metrics?.total_pii_redacted ?? 0}</div>
+            </div>
+            <div className="card">
+              <div className="metric-label">ERP Synced</div>
+              <div className="metric-value">{metrics?.erp_synced_total ?? 0}</div>
             </div>
           </section>
 
@@ -346,6 +401,7 @@ export default function App() {
                 <p className="subtitle">Reason: {item.error_reason}</p>
                 <textarea
                   className="json-editor"
+                  aria-label={`Quarantine JSON ${item.id}`}
                   value={patchDrafts[item.id] ?? ""}
                   onChange={(e) =>
                     setPatchDrafts((prev) => ({ ...prev, [item.id]: e.target.value }))
@@ -412,6 +468,51 @@ export default function App() {
               </div>
             ))
           )}
+        </section>
+      )}
+
+      {activeTab === "erp" && (
+        <section className="panel">
+          <div className="row-actions" style={{ justifyContent: "space-between", marginTop: 0 }}>
+            <h2>Outbound Legacy ERP Sync Outbox</h2>
+            <button type="button" onClick={() => void handleDispatchErp()}>
+              Dispatch to Legacy ERP
+            </button>
+          </div>
+          <table>
+            <thead>
+              <tr>
+                <th>Job</th>
+                <th>Event</th>
+                <th>Status</th>
+                <th>Attempts</th>
+                <th>External ERP Ref</th>
+              </tr>
+            </thead>
+            <tbody>
+              {erpJobs.length === 0 ? (
+                <tr>
+                  <td colSpan={5}>No ERP sync jobs enqueued yet for tenant {tenantId}.</td>
+                </tr>
+              ) : (
+                erpJobs.map((job) => (
+                  <tr key={job.id}>
+                    <td>#{job.id}</td>
+                    <td>Event #{job.event_id}</td>
+                    <td>
+                      <span className={`badge ${job.status === "synced" ? "ok" : "warn"}`}>
+                        {job.status}
+                      </span>
+                    </td>
+                    <td>
+                      {job.attempt_count}/{job.max_attempts}
+                    </td>
+                    <td>{job.external_erp_ref ?? "—"}</td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
         </section>
       )}
     </div>

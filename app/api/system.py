@@ -5,7 +5,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.db import get_db
-from app.models import ExtractedInsight, ProcessedEvent, QuarantinedEvent, utc_now
+from app.models import ErpSyncJob, ExtractedInsight, ProcessedEvent, QuarantinedEvent, utc_now
 from app.schemas import HealthResponse, TenantMetricsResponse
 from app.security import OperatorContext, get_operator_context
 
@@ -99,6 +99,24 @@ def get_tenant_metrics(
         )
         or 0
     )
+    erp_pending = int(
+        db.scalar(
+            select(func.count(ErpSyncJob.id)).where(
+                ErpSyncJob.tenant_id == tid,
+                ErpSyncJob.status.in_(("pending", "retry_scheduled")),
+            )
+        )
+        or 0
+    )
+    erp_synced = int(
+        db.scalar(
+            select(func.count(ErpSyncJob.id)).where(
+                ErpSyncJob.tenant_id == tid,
+                ErpSyncJob.status == "synced",
+            )
+        )
+        or 0
+    )
 
     return TenantMetricsResponse(
         tenant_id=tid,
@@ -111,4 +129,6 @@ def get_tenant_metrics(
         insights_approved_total=approved,
         insights_rejected_total=rejected,
         total_pii_redacted=total_pii,
+        erp_pending_total=erp_pending,
+        erp_synced_total=erp_synced,
     )

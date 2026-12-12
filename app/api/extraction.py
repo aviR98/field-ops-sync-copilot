@@ -16,6 +16,7 @@ from app.schemas import (
     serialize_insight,
 )
 from app.security import OperatorContext, get_operator_context, record_audit_log, require_roles
+from app.services.erp_sync import enqueue_erp_sync
 from app.services.extractor import extract_work_order
 from app.services.pii_redactor import redact_pii
 
@@ -75,6 +76,9 @@ def extract_event_insight(
 
     db.commit()
     db.refresh(insight)
+    if insight.review_status == "auto_approved":
+        enqueue_erp_sync(db, event=event, insight=insight)
+        db.commit()
     logger.info(
         "Event insight extracted",
         extra={
@@ -148,6 +152,11 @@ def submit_review_decision(
     insight.review_status = payload.decision
     insight.reviewed_at = utc_now()
 
+    if payload.decision == "approved":
+        event = db.get(ProcessedEvent, insight.event_id)
+        if event is not None:
+            enqueue_erp_sync(db, event=event, insight=insight)
+
     record_audit_log(
         db=db,
         context=context,
@@ -162,6 +171,9 @@ def submit_review_decision(
     )
     db.commit()
     db.refresh(insight)
+    if insight.review_status == "auto_approved":
+        enqueue_erp_sync(db, event=event, insight=insight)
+        db.commit()
 
     logger.info(
         "HITL review decision recorded",

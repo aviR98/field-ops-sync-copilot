@@ -23,6 +23,7 @@ from app.schemas import (
     serialize_processed,
 )
 from app.security import OperatorContext, get_operator_context, record_audit_log, require_roles
+from app.services.hybrid_search import compute_event_embedding
 from app.services.pii_redactor import redact_pii
 
 router = APIRouter(tags=["ingestion"])
@@ -80,6 +81,12 @@ def persist_audit_event(
         site_code=event.site_code,
         raw_notes=event.raw_notes,
         payload=event.payload,
+        embedding=compute_event_embedding(
+            site_code=event.site_code,
+            device_id=event.device_id,
+            raw_notes=event.raw_notes,
+            payload=event.payload,
+        ),
         ingested_at=utc_now(),
     )
     db.add(record)

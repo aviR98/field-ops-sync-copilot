@@ -38,13 +38,17 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expi
 
 
 def init_db(bind_engine: Engine | None = None) -> None:
-    """Register ORM models, create missing tables, and apply safe additive column upgrades."""
+    """Register ORM models, enable pgvector on Postgres, and create/upgrade tables."""
     import app.models  # noqa: F401
 
     target_engine = bind_engine or engine
+    if target_engine.dialect.name == "postgresql":
+        with target_engine.begin() as conn:
+            conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+
     Base.metadata.create_all(bind=target_engine)
 
-    # Ensure pre-existing SQLite/Postgres databases gain additive tenant_id columns safely.
+    # Ensure pre-existing local SQLite/Postgres databases gain additive columns safely.
     inspector = inspect(target_engine)
     for table_name in ("processed_events", "quarantined_events"):
         if inspector.has_table(table_name):
@@ -57,6 +61,12 @@ def init_db(bind_engine: Engine | None = None) -> None:
                             "ADD COLUMN tenant_id VARCHAR(64) NOT NULL DEFAULT 'default_tenant'"
                         )
                     )
+    if inspector.has_table("processed_events"):
+        p_cols = {col["name"] for col in inspector.get_columns("processed_events")}
+        if "embedding" not in p_cols:
+            col_type = "VECTOR(128)" if target_engine.dialect.name == "postgresql" else "JSON"
+            with target_engine.begin() as conn:
+                conn.execute(text(f"ALTER TABLE processed_events ADD COLUMN embedding {col_type}"))
 
 
 def get_db() -> Generator[Session, None, None]:

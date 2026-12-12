@@ -3,6 +3,7 @@ export type OperatorRole = "field_tech" | "ops_manager" | "admin";
 export interface OperatorHeaders {
   tenantId: string;
   role: OperatorRole;
+  bearerToken?: string;
 }
 
 export interface TenantMetrics {
@@ -16,6 +17,8 @@ export interface TenantMetrics {
   insights_approved_total: number;
   insights_rejected_total: number;
   total_pii_redacted: number;
+  erp_pending_total: number;
+  erp_synced_total: number;
 }
 
 export interface ProcessedEventRecord {
@@ -76,6 +79,32 @@ export interface ExtractedInsightRecord {
   reviewed_at: string | null;
 }
 
+export interface ErpSyncJobRecord {
+  id: number;
+  tenant_id: string;
+  insight_id: number;
+  event_id: number;
+  target_system: string;
+  idempotency_key: string;
+  erp_payload: Record<string, unknown>;
+  status: string;
+  attempt_count: number;
+  max_attempts: number;
+  last_error: string | null;
+  external_erp_ref: string | null;
+  created_at: string;
+  synced_at: string | null;
+}
+
+export interface ErpDispatchSummary {
+  processed: number;
+  synced: number;
+  retried: number;
+  failed: number;
+  skipped_circuit_open: number;
+  circuit_state: string;
+}
+
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "http://127.0.0.1:8000";
 
 async function apiFetch<T>(
@@ -83,12 +112,19 @@ async function apiFetch<T>(
   headersCtx: OperatorHeaders,
   init?: RequestInit
 ): Promise<T> {
+  const authHeaders: Record<string, string> = {
+    "Content-Type": "application/json",
+    "X-Tenant-ID": headersCtx.tenantId,
+    "X-Operator-Role": headersCtx.role,
+  };
+  if (headersCtx.bearerToken?.trim()) {
+    authHeaders.Authorization = `Bearer ${headersCtx.bearerToken.trim()}`;
+  }
+
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
     headers: {
-      "Content-Type": "application/json",
-      "X-Tenant-ID": headersCtx.tenantId,
-      "X-Operator-Role": headersCtx.role,
+      ...authHeaders,
       ...(init?.headers ?? {}),
     },
   });
@@ -157,5 +193,22 @@ export function submitReviewDecision(
   return apiFetch(`/review-queue/${insightId}/decision`, ctx, {
     method: "POST",
     body: JSON.stringify({ decision, reviewer_note: reviewerNote }),
+  });
+}
+
+export function fetchErpOutbox(
+  ctx: OperatorHeaders
+): Promise<{ items: ErpSyncJobRecord[]; total: number }> {
+  return apiFetch("/erp-sync/outbox?limit=25", ctx);
+}
+
+export function dispatchErpOutbox(ctx: OperatorHeaders): Promise<ErpDispatchSummary> {
+  return apiFetch("/erp-sync/dispatch", ctx, { method: "POST" });
+}
+
+export function mintDevToken(ctx: OperatorHeaders): Promise<{ access_token: string }> {
+  return apiFetch("/auth/token", ctx, {
+    method: "POST",
+    body: JSON.stringify({ tenant_id: ctx.tenantId, role: ctx.role }),
   });
 }

@@ -5,7 +5,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from app.models import AuditLog, ExtractedInsight, ProcessedEvent, QuarantinedEvent
+from app.models import AuditLog, ErpSyncJob, ExtractedInsight, ProcessedEvent, QuarantinedEvent
 from app.services.hybrid_search import HybridSearchHit
 
 
@@ -199,6 +199,51 @@ class TenantMetricsResponse(BaseModel):
     insights_approved_total: int
     insights_rejected_total: int
     total_pii_redacted: int
+    erp_pending_total: int = 0
+    erp_synced_total: int = 0
+
+
+class ErpSyncJobRecord(BaseModel):
+    """Serialized representation of an outbound legacy ERP outbox job."""
+
+    id: int
+    tenant_id: str
+    insight_id: int
+    event_id: int
+    target_system: str
+    idempotency_key: str
+    erp_payload: dict[str, Any]
+    status: str
+    attempt_count: int
+    max_attempts: int
+    last_error: str | None = None
+    external_erp_ref: str | None = None
+    created_at: str
+    synced_at: str | None = None
+
+
+class ErpOutboxListResponse(BaseModel):
+    """Paginated response for tenant-scoped ERP outbox jobs."""
+
+    items: list[ErpSyncJobRecord]
+    total: int
+    limit: int
+    offset: int
+
+
+class DevTokenRequest(BaseModel):
+    """Payload to mint a signed HS256 JWT in local dev_headers mode."""
+
+    tenant_id: str = Field(default="default_tenant", min_length=1, max_length=64)
+    role: Literal["field_tech", "ops_manager", "admin"] = "ops_manager"
+    operator_id: str = Field(default="demo-operator", min_length=1, max_length=128)
+
+
+class TokenResponse(BaseModel):
+    """Bearer access token response."""
+
+    access_token: str
+    token_type: Literal["bearer"] = "bearer"
 
 
 def to_utc_iso(dt: datetime) -> str:
@@ -273,4 +318,24 @@ def serialize_audit_log(row: AuditLog) -> AuditLogRecord:
         resource_id=row.resource_id,
         details=row.details,
         created_at=to_utc_iso(row.created_at),
+    )
+
+
+def serialize_erp_job(row: ErpSyncJob) -> ErpSyncJobRecord:
+    """Convert an ErpSyncJob ORM row to its Pydantic response schema."""
+    return ErpSyncJobRecord(
+        id=row.id,
+        tenant_id=row.tenant_id,
+        insight_id=row.insight_id,
+        event_id=row.event_id,
+        target_system=row.target_system,
+        idempotency_key=row.idempotency_key,
+        erp_payload=row.erp_payload,
+        status=row.status,
+        attempt_count=row.attempt_count,
+        max_attempts=row.max_attempts,
+        last_error=row.last_error,
+        external_erp_ref=row.external_erp_ref,
+        created_at=to_utc_iso(row.created_at),
+        synced_at=to_utc_iso(row.synced_at) if row.synced_at is not None else None,
     )
