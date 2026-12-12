@@ -197,14 +197,19 @@ describe("Ops Control Plane E2E Flows", () => {
     fetchMock.mockReset();
   });
 
-  it("extracts insight, searches, replays quarantine, approves HITL, and dispatches ERP", async () => {
+  it("optimizes API calls, formats labels, and completes all 4 tab flows", async () => {
     const user = userEvent.setup();
     render(<App />);
 
-    // 1. Live telemetry: Extract Insight opens inspector + Hybrid Search
+    // 1. Lazy tab loading: Telemetry initial load fetches only /metrics, /events, and /review-queue?status=all (3 calls)
     await waitFor(() => expect(screen.getAllByText("BLR-WH-01").length).toBeGreaterThanOrEqual(1));
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(screen.getAllByText("Not Extracted").length).toBeGreaterThanOrEqual(1);
+
     await user.click(screen.getByRole("button", { name: "Extract Insight" }));
     await waitFor(() => expect(screen.getByText(/Freeze SKU bin\./i)).toBeInTheDocument());
+    expect(screen.getAllByText("Needs Review").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("Inventory Shrinkage")).toBeInTheDocument();
 
     // Quick Ingest Modal opens & sends preset event
     await user.click(screen.getByRole("button", { name: /\+ Ingest Event/i }));
@@ -238,13 +243,14 @@ describe("Ops Control Plane E2E Flows", () => {
     const marks = screen.getAllByText("shortage SKU-90210").filter((el) => el.tagName === "MARK");
     expect(marks.length).toBeGreaterThanOrEqual(1);
     await user.click(screen.getByRole("button", { name: "Approve" }));
-    await waitFor(() => expect(screen.getByText(/Insight #3 marked approved/i)).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText(/Insight #3 marked Approved/i)).toBeInTheDocument());
 
     // 4. ERP Sync Outbox dispatch
     await user.click(screen.getByRole("button", { name: /ERP Sync Outbox/i }));
+    await waitFor(() => expect(screen.getByText("Pending")).toBeInTheDocument());
     await user.click(screen.getByRole("button", { name: /Dispatch to Legacy ERP/i }));
     await waitFor(() =>
-      expect(screen.getByText(/ERP dispatch complete: synced=1/i)).toBeInTheDocument()
+      expect(screen.getByText(/ERP dispatch complete: 1 synced/i)).toBeInTheDocument()
     );
   });
 });

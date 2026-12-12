@@ -1,4 +1,4 @@
-import { FormEvent, ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { FormEvent, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ErpSyncJobRecord,
   ExtractedInsightRecord,
@@ -21,6 +21,7 @@ import {
   runHybridSearch,
   submitReviewDecision,
 } from "./api.ts";
+import { formatInr, formatStatusLabel, formatTimestamp } from "./formatters.ts";
 
 type ActiveTab = "telemetry" | "quarantine" | "review" | "erp";
 
@@ -30,15 +31,6 @@ function readInitialTab(): ActiveTab {
   if (typeof window === "undefined") return "telemetry";
   const tab = new URLSearchParams(window.location.search).get("tab");
   return VALID_TABS.includes(tab as ActiveTab) ? (tab as ActiveTab) : "telemetry";
-}
-
-function formatInr(amount: number | null): string {
-  if (amount === null || Number.isNaN(amount)) return "—";
-  return new Intl.NumberFormat("en-IN", {
-    style: "currency",
-    currency: "INR",
-    maximumFractionDigits: 0,
-  }).format(amount);
 }
 
 function renderHighlightedEvidence(text: string, spans: string[]): ReactNode {
@@ -58,7 +50,14 @@ function renderHighlightedEvidence(text: string, spans: string[]): ReactNode {
 
 function statusBadgeClass(status: string): string {
   if (status === "auto_approved" || status === "approved" || status === "synced") return "ok";
-  if (status === "needs_review" || status === "quarantined" || status === "pending") return "warn";
+  if (
+    status === "needs_review" ||
+    status === "quarantined" ||
+    status === "pending" ||
+    status === "retry_scheduled"
+  ) {
+    return "warn";
+  }
   if (status === "rejected" || status === "failed" || status === "critical") return "crit";
   return "info";
 }
@@ -66,7 +65,15 @@ function statusBadgeClass(status: string): string {
 function NavIcon({ name }: { name: ActiveTab }) {
   if (name === "telemetry") {
     return (
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+      <svg
+        width="16"
+        height="16"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        aria-hidden="true"
+      >
         <path d="M3 3v18h18" />
         <path d="m19 9-5 5-4-4-3 3" />
       </svg>
@@ -74,7 +81,15 @@ function NavIcon({ name }: { name: ActiveTab }) {
   }
   if (name === "quarantine") {
     return (
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+      <svg
+        width="16"
+        height="16"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        aria-hidden="true"
+      >
         <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
         <path d="M12 9v4" />
         <path d="M12 17h.01" />
@@ -83,14 +98,30 @@ function NavIcon({ name }: { name: ActiveTab }) {
   }
   if (name === "review") {
     return (
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+      <svg
+        width="16"
+        height="16"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        aria-hidden="true"
+      >
         <path d="M9 11l3 3L22 4" />
         <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
       </svg>
     );
   }
   return (
-    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      aria-hidden="true"
+    >
       <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" />
       <path d="m3.3 7 8.7 5 8.7-5" />
       <path d="M12 22V12" />
@@ -100,9 +131,11 @@ function NavIcon({ name }: { name: ActiveTab }) {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>(readInitialTab);
+  const [tenantInput, setTenantInput] = useState("default_tenant");
   const [tenantId, setTenantId] = useState("default_tenant");
   const [role, setRole] = useState<OperatorRole>("ops_manager");
   const [bearerToken, setBearerToken] = useState("");
+  const [isSyncing, setIsSyncing] = useState(false);
 
   const [metrics, setMetrics] = useState<TenantMetrics | null>(null);
   const [events, setEvents] = useState<ProcessedEventRecord[]>([]);
@@ -124,6 +157,18 @@ export default function App() {
 
   const [showIngestModal, setShowIngestModal] = useState(false);
   const [ingestDraft, setIngestDraft] = useState("");
+
+  const activeAbortRef = useRef<AbortController | null>(null);
+
+  // Debounce tenant ID edits so typing doesn't trigger per-keystroke API storms.
+  useEffect(() => {
+    const trimmed = tenantInput.trim() || "default_tenant";
+    if (trimmed === tenantId) return;
+    const timer = window.setTimeout(() => {
+      setTenantId(trimmed);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [tenantInput, tenantId]);
 
   const insightByEventId = useMemo(() => {
     const map = new Map<number, ExtractedInsightRecord>();
@@ -156,44 +201,80 @@ export default function App() {
     }
   };
 
-  const refreshAll = useCallback(async () => {
-    const ctx: OperatorHeaders = { tenantId, role, bearerToken };
-    try {
-      setBanner((prev) => (prev?.kind === "error" ? null : prev));
-      const [m, ev, q, rq, allIns, erp] = await Promise.all([
-        fetchMetrics(ctx),
-        fetchEvents(ctx),
-        fetchQuarantine(ctx),
-        fetchReviewQueue(ctx, "needs_review"),
-        fetchReviewQueue(ctx, "all"),
-        fetchErpOutbox(ctx),
-      ]);
-      setMetrics(m);
-      setEvents(ev.items);
-      setQuarantineItems(q.items);
-      setReviewItems(rq.items);
-      setAllInsights(allIns.items);
-      setErpJobs(erp.items);
-      setPatchDrafts((prev) => {
-        const next = { ...prev };
-        for (const item of q.items) {
-          if (!(item.id in next)) {
-            next[item.id] = JSON.stringify(item.raw_payload, null, 2);
-          }
+  // Fetch only /metrics + data needed for the currently visible tab (with AbortController).
+  const refreshActiveView = useCallback(
+    async (targetTab: ActiveTab = activeTab) => {
+      activeAbortRef.current?.abort();
+      const controller = new AbortController();
+      activeAbortRef.current = controller;
+      const { signal } = controller;
+      const ctx: OperatorHeaders = { tenantId, role, bearerToken };
+
+      setIsSyncing(true);
+      try {
+        setBanner((prev) => (prev?.kind === "error" ? null : prev));
+
+        if (targetTab === "telemetry") {
+          const [m, ev, allIns] = await Promise.all([
+            fetchMetrics(ctx, signal),
+            fetchEvents(ctx, signal),
+            fetchReviewQueue(ctx, "all", signal),
+          ]);
+          setMetrics(m);
+          setEvents(ev.items);
+          setAllInsights(allIns.items);
+          setReviewItems(allIns.items.filter((item) => item.review_status === "needs_review"));
+        } else if (targetTab === "quarantine") {
+          const [m, q] = await Promise.all([fetchMetrics(ctx, signal), fetchQuarantine(ctx, signal)]);
+          setMetrics(m);
+          setQuarantineItems(q.items);
+          setPatchDrafts((prev) => {
+            const next = { ...prev };
+            for (const item of q.items) {
+              if (!(item.id in next)) {
+                next[item.id] = JSON.stringify(item.raw_payload, null, 2);
+              }
+            }
+            return next;
+          });
+        } else if (targetTab === "review") {
+          const [m, rq] = await Promise.all([
+            fetchMetrics(ctx, signal),
+            fetchReviewQueue(ctx, "needs_review", signal),
+          ]);
+          setMetrics(m);
+          setReviewItems(rq.items);
+        } else {
+          const [m, erp] = await Promise.all([
+            fetchMetrics(ctx, signal),
+            fetchErpOutbox(ctx, signal),
+          ]);
+          setMetrics(m);
+          setErpJobs(erp.items);
         }
-        return next;
-      });
-    } catch (err) {
-      setBanner({
-        kind: "error",
-        text: err instanceof Error ? err.message : "Failed to load control plane data.",
-      });
-    }
-  }, [tenantId, role, bearerToken]);
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
+        setBanner({
+          kind: "error",
+          text: err instanceof Error ? err.message : "Failed to load control plane data.",
+        });
+      } finally {
+        if (activeAbortRef.current === controller) {
+          setIsSyncing(false);
+        }
+      }
+    },
+    [activeTab, tenantId, role, bearerToken]
+  );
 
   useEffect(() => {
-    void refreshAll();
-  }, [refreshAll]);
+    void refreshActiveView(activeTab);
+    return () => {
+      activeAbortRef.current?.abort();
+    };
+  }, [refreshActiveView, activeTab]);
 
   const ctx: OperatorHeaders = { tenantId, role, bearerToken };
 
@@ -234,10 +315,10 @@ export default function App() {
         kind: "info",
         text:
           res.status === "quarantined"
-            ? `Schema drift captured -> Quarantine #${res.quarantine_id}.`
-            : `Event ${res.status}: ${res.idempotency_key}.`,
+            ? `Schema drift captured in Quarantine #${res.quarantine_id}.`
+            : `Event ${formatStatusLabel(res.status)}: ${res.idempotency_key}.`,
       });
-      await refreshAll();
+      await refreshActiveView();
     } catch (err) {
       setBanner({
         kind: "error",
@@ -271,9 +352,9 @@ export default function App() {
       setSelectedInsight(insight);
       setBanner({
         kind: "info",
-        text: `Event #${eventId} extracted -> ${insight.review_status} (${(insight.confidence_score * 100).toFixed(0)}% confidence).`,
+        text: `Event #${eventId} extracted — ${formatStatusLabel(insight.review_status)} (${(insight.confidence_score * 100).toFixed(0)}% confidence).`,
       });
-      await refreshAll();
+      await refreshActiveView();
     } catch (err) {
       setBanner({
         kind: "error",
@@ -290,9 +371,9 @@ export default function App() {
       await replayQuarantine(ctx, quarantineId, parsed);
       setBanner({
         kind: "info",
-        text: `Quarantine #${quarantineId} patched and replayed into processed_events.`,
+        text: `Quarantine #${quarantineId} patched and replayed into processed events.`,
       });
-      await refreshAll();
+      await refreshActiveView();
     } catch (err) {
       setBanner({
         kind: "error",
@@ -342,12 +423,12 @@ export default function App() {
       await submitReviewDecision(ctx, insightId, decision, `Reviewed via Ops Console (${role})`);
       setBanner({
         kind: "info",
-        text: `Insight #${insightId} marked ${decision}.`,
+        text: `Insight #${insightId} marked ${formatStatusLabel(decision)}.`,
       });
       if (selectedInsight?.id === insightId) {
         setSelectedInsight((prev) => (prev ? { ...prev, review_status: decision } : null));
       }
-      await refreshAll();
+      await refreshActiveView();
     } catch (err) {
       setBanner({
         kind: "error",
@@ -361,9 +442,9 @@ export default function App() {
       const summary = await dispatchErpOutbox(ctx);
       setBanner({
         kind: "info",
-        text: `ERP dispatch complete: synced=${summary.synced}, retried=${summary.retried}, circuit=${summary.circuit_state}.`,
+        text: `ERP dispatch complete: ${summary.synced} synced, ${summary.retried} retried (Circuit: ${formatStatusLabel(summary.circuit_state)}).`,
       });
-      await refreshAll();
+      await refreshActiveView();
     } catch (err) {
       setBanner({
         kind: "error",
@@ -378,7 +459,7 @@ export default function App() {
       setBearerToken(res.access_token);
       setBanner({
         kind: "info",
-        text: `Signed JWT active for tenant=${tenantId}, role=${role}.`,
+        text: `Signed JWT active for ${tenantId} (${formatStatusLabel(role)}).`,
       });
     } catch (err) {
       setBanner({
@@ -397,7 +478,14 @@ export default function App() {
       <aside className="sidebar" aria-label="Primary Navigation">
         <div className="brand">
           <div className="brand-mark" aria-hidden="true">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4">
+            <svg
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.4"
+            >
               <path d="M12 2L2 7l10 5 10-5-10-5z" />
               <path d="M2 17l10 5 10-5" />
               <path d="M2 12l10 5 10-5" />
@@ -417,7 +505,7 @@ export default function App() {
           >
             <span className="nav-item-left">
               <NavIcon name="telemetry" />
-              <span>Live Telemetry &amp; Hybrid Search</span>
+              <span>Live Telemetry &amp; Search</span>
             </span>
             <span className="nav-pill">{metrics?.processed_events_total ?? 0}</span>
           </button>
@@ -474,8 +562,8 @@ export default function App() {
               name="tenant_id"
               spellCheck={false}
               autoComplete="off"
-              value={tenantId}
-              onChange={(e) => setTenantId(e.target.value)}
+              value={tenantInput}
+              onChange={(e) => setTenantInput(e.target.value)}
               aria-label="Tenant ID"
             />
           </label>
@@ -487,9 +575,9 @@ export default function App() {
               onChange={(e) => setRole(e.target.value as OperatorRole)}
               aria-label="Operator Role"
             >
-              <option value="field_tech">field_tech</option>
-              <option value="ops_manager">ops_manager</option>
-              <option value="admin">admin</option>
+              <option value="field_tech">Field Technician</option>
+              <option value="ops_manager">Ops Manager</option>
+              <option value="admin">Admin</option>
             </select>
           </label>
         </div>
@@ -497,7 +585,13 @@ export default function App() {
 
       <div className="main-area">
         <header className="topbar">
-          <h1 className="topbar-heading">Field Ops &amp; Legacy ERP Sync Copilot</h1>
+          <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+            <h1 className="topbar-heading">Field Ops &amp; Legacy ERP Sync Copilot</h1>
+            <span className="status-pill" aria-live="polite">
+              <span className={`status-dot ${isSyncing ? "syncing" : ""}`} aria-hidden="true" />
+              {isSyncing ? "Syncing…" : "Live"}
+            </span>
+          </div>
           <div className="topbar-actions">
             <button type="button" className="primary" onClick={() => openIngestModal("hitl")}>
               + Ingest Event
@@ -509,7 +603,7 @@ export default function App() {
               type="button"
               onClick={() => {
                 setBanner(null);
-                void refreshAll();
+                void refreshActiveView();
               }}
             >
               Refresh
@@ -632,7 +726,7 @@ export default function App() {
                         <option value="all">All Statuses</option>
                         <option value="not_extracted">Not Extracted</option>
                         <option value="needs_review">Needs Review</option>
-                        <option value="auto_approved">Auto Approved</option>
+                        <option value="auto_approved">Auto-Approved</option>
                         <option value="approved">Approved</option>
                         <option value="rejected">Rejected</option>
                       </select>
@@ -644,6 +738,7 @@ export default function App() {
                         <tr>
                           <th>ID</th>
                           <th>Site</th>
+                          <th>Captured</th>
                           <th>Notes</th>
                           <th>Status</th>
                           <th>Action</th>
@@ -652,7 +747,7 @@ export default function App() {
                       <tbody>
                         {filteredEvents.length === 0 ? (
                           <tr>
-                            <td colSpan={5}>
+                            <td colSpan={6}>
                               <div className="empty-state">
                                 No events match the active filters. Click{" "}
                                 <strong>+ Ingest Event</strong> to add one.
@@ -664,25 +759,25 @@ export default function App() {
                             const existingInsight = insightByEventId.get(ev.id);
                             const isBusy = extractingEventId === ev.id;
                             const isSelected = selectedInsight?.event_id === ev.id;
+                            const rawStatus = existingInsight?.review_status ?? "not_extracted";
                             return (
                               <tr key={ev.id} className={isSelected ? "selected-row" : ""}>
                                 <td className="mono">#{ev.id}</td>
                                 <td className="mono" translate="no">
                                   {ev.site_code}
                                 </td>
+                                <td className="mono">{formatTimestamp(ev.ingested_at)}</td>
                                 <td className="notes-preview" title={ev.raw_notes}>
                                   {existingInsight?.redacted_notes ?? ev.raw_notes}
                                 </td>
                                 <td>
-                                  {existingInsight ? (
-                                    <span
-                                      className={`badge ${statusBadgeClass(existingInsight.review_status)}`}
-                                    >
-                                      {existingInsight.review_status}
-                                    </span>
-                                  ) : (
-                                    <span className="badge">not_extracted</span>
-                                  )}
+                                  <span
+                                    className={`badge ${
+                                      existingInsight ? statusBadgeClass(rawStatus) : ""
+                                    }`}
+                                  >
+                                    {formatStatusLabel(rawStatus)}
+                                  </span>
                                 </td>
                                 <td>
                                   {existingInsight ? (
@@ -717,7 +812,10 @@ export default function App() {
                     <div className="panel-header" style={{ marginBottom: 8 }}>
                       <div>
                         <h2>Insight #{selectedInsight.id}</h2>
-                        <p className="subtitle">Event #{selectedInsight.event_id}</p>
+                        <p className="subtitle">
+                          Event #{selectedInsight.event_id} ·{" "}
+                          {formatTimestamp(selectedInsight.created_at)}
+                        </p>
                       </div>
                       <div className="row-actions" style={{ marginTop: 0 }}>
                         <button
@@ -737,15 +835,15 @@ export default function App() {
 
                     <div className="row-actions" style={{ marginTop: 0 }}>
                       <span className={`badge ${statusBadgeClass(selectedInsight.review_status)}`}>
-                        {selectedInsight.review_status}
+                        {formatStatusLabel(selectedInsight.review_status)}
                       </span>
                       <span
                         className={`badge ${statusBadgeClass(selectedInsight.structured_data.urgency)}`}
                       >
-                        {selectedInsight.structured_data.urgency}
+                        {formatStatusLabel(selectedInsight.structured_data.urgency)}
                       </span>
                       <span className="badge">
-                        {selectedInsight.structured_data.incident_category}
+                        {formatStatusLabel(selectedInsight.structured_data.incident_category)}
                       </span>
                     </div>
 
@@ -805,9 +903,14 @@ export default function App() {
               ) : (
                 quarantineItems.map((item) => (
                   <div key={item.id} className="card" style={{ marginBottom: 12 }}>
-                    <div className="row-actions" style={{ justifyContent: "space-between", marginTop: 0 }}>
-                      <strong>Quarantine #{item.id}</strong>
-                      <span className="badge warn">{item.status}</span>
+                    <div
+                      className="row-actions"
+                      style={{ justifyContent: "space-between", marginTop: 0 }}
+                    >
+                      <strong>
+                        Quarantine #{item.id} · {formatTimestamp(item.created_at)}
+                      </strong>
+                      <span className="badge warn">{formatStatusLabel(item.status)}</span>
                     </div>
                     <p className="subtitle">
                       <strong>Schema Error:</strong> {item.error_reason}
@@ -855,17 +958,24 @@ export default function App() {
               ) : (
                 reviewItems.map((insight) => (
                   <div key={insight.id} className="card" style={{ marginBottom: 12 }}>
-                    <div className="row-actions" style={{ justifyContent: "space-between", marginTop: 0 }}>
+                    <div
+                      className="row-actions"
+                      style={{ justifyContent: "space-between", marginTop: 0 }}
+                    >
                       <div>
                         <strong>
                           Insight #{insight.id} (Event #{insight.event_id})
                         </strong>{" "}
-                        <span className="badge crit">{insight.structured_data.urgency}</span>{" "}
+                        <span className="badge crit">
+                          {formatStatusLabel(insight.structured_data.urgency)}
+                        </span>{" "}
                         <span className="badge warn">
                           Confidence: {(insight.confidence_score * 100).toFixed(0)}%
                         </span>
                       </div>
-                      <span className="badge">{insight.structured_data.incident_category}</span>
+                      <span className="badge">
+                        {formatStatusLabel(insight.structured_data.incident_category)}
+                      </span>
                     </div>
                     <p style={{ margin: "10px 0" }}>
                       {renderHighlightedEvidence(
@@ -923,12 +1033,13 @@ export default function App() {
                       <th>Status</th>
                       <th>Attempts</th>
                       <th>External ERP Ref</th>
+                      <th>Synced At</th>
                     </tr>
                   </thead>
                   <tbody>
                     {erpJobs.length === 0 ? (
                       <tr>
-                        <td colSpan={5}>
+                        <td colSpan={6}>
                           <div className="empty-state">
                             No ERP sync jobs enqueued yet for tenant <strong>{tenantId}</strong>.
                           </div>
@@ -941,7 +1052,7 @@ export default function App() {
                           <td className="mono">Event #{job.event_id}</td>
                           <td>
                             <span className={`badge ${statusBadgeClass(job.status)}`}>
-                              {job.status}
+                              {formatStatusLabel(job.status)}
                             </span>
                           </td>
                           <td className="mono">
@@ -950,6 +1061,7 @@ export default function App() {
                           <td className="mono" translate="no">
                             {job.external_erp_ref ?? "—"}
                           </td>
+                          <td className="mono">{formatTimestamp(job.synced_at)}</td>
                         </tr>
                       ))
                     )}
@@ -962,7 +1074,12 @@ export default function App() {
       </div>
 
       {showIngestModal && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Ingest Test Event">
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Ingest Test Event"
+        >
           <div className="modal">
             <div className="panel-header">
               <h2>Ingest Test Event</h2>

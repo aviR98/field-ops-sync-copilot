@@ -110,7 +110,8 @@ const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "http://127.0.0.1:8000";
 async function apiFetch<T>(
   path: string,
   headersCtx: OperatorHeaders,
-  init?: RequestInit
+  init?: RequestInit,
+  signal?: AbortSignal
 ): Promise<T> {
   const authHeaders: Record<string, string> = {
     "Content-Type": "application/json",
@@ -123,6 +124,7 @@ async function apiFetch<T>(
 
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
+    signal,
     headers: {
       ...authHeaders,
       ...(init?.headers ?? {}),
@@ -136,14 +138,15 @@ async function apiFetch<T>(
   return (await res.json()) as T;
 }
 
-export function fetchMetrics(ctx: OperatorHeaders): Promise<TenantMetrics> {
-  return apiFetch<TenantMetrics>("/metrics", ctx);
+export function fetchMetrics(ctx: OperatorHeaders, signal?: AbortSignal): Promise<TenantMetrics> {
+  return apiFetch<TenantMetrics>("/metrics", ctx, undefined, signal);
 }
 
 export function fetchEvents(
-  ctx: OperatorHeaders
+  ctx: OperatorHeaders,
+  signal?: AbortSignal
 ): Promise<{ items: ProcessedEventRecord[]; total: number }> {
-  return apiFetch("/events?limit=25", ctx);
+  return apiFetch("/events?limit=25", ctx, undefined, signal);
 }
 
 export function extractEvent(
@@ -157,15 +160,17 @@ export function extractEvent(
 
 export function runHybridSearch(
   ctx: OperatorHeaders,
-  query: string
+  query: string,
+  signal?: AbortSignal
 ): Promise<{ hits: HybridSearchHit[]; total: number }> {
-  return apiFetch(`/search?q=${encodeURIComponent(query)}&limit=10`, ctx);
+  return apiFetch(`/search?q=${encodeURIComponent(query)}&limit=10`, ctx, undefined, signal);
 }
 
 export function fetchQuarantine(
-  ctx: OperatorHeaders
+  ctx: OperatorHeaders,
+  signal?: AbortSignal
 ): Promise<{ items: QuarantinedEventRecord[]; total: number }> {
-  return apiFetch("/quarantine?status=quarantined&limit=25", ctx);
+  return apiFetch("/quarantine?status=quarantined&limit=25", ctx, undefined, signal);
 }
 
 export function replayQuarantine(
@@ -181,9 +186,15 @@ export function replayQuarantine(
 
 export function fetchReviewQueue(
   ctx: OperatorHeaders,
-  status: string = "needs_review"
+  status: string = "needs_review",
+  signal?: AbortSignal
 ): Promise<{ items: ExtractedInsightRecord[]; total: number }> {
-  return apiFetch(`/review-queue?status=${encodeURIComponent(status)}&limit=25`, ctx);
+  return apiFetch(
+    `/review-queue?status=${encodeURIComponent(status)}&limit=50`,
+    ctx,
+    undefined,
+    signal
+  );
 }
 
 export function submitReviewDecision(
@@ -199,9 +210,10 @@ export function submitReviewDecision(
 }
 
 export function fetchErpOutbox(
-  ctx: OperatorHeaders
+  ctx: OperatorHeaders,
+  signal?: AbortSignal
 ): Promise<{ items: ErpSyncJobRecord[]; total: number }> {
-  return apiFetch("/erp-sync/outbox?limit=25", ctx);
+  return apiFetch("/erp-sync/outbox?limit=25", ctx, undefined, signal);
 }
 
 export function dispatchErpOutbox(ctx: OperatorHeaders): Promise<ErpDispatchSummary> {
