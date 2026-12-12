@@ -1,4 +1,4 @@
-.PHONY: run lint test seed eval migrate ui-test check
+.PHONY: run lint test seed demo-seed eval migrate ui-test check
 
 run:
 	./venv/bin/uvicorn app.main:app --reload
@@ -11,6 +11,9 @@ test:
 
 seed:
 	./venv/bin/python scripts/generate_enterprise_data.py --count 10000
+
+demo-seed:
+	./venv/bin/python scripts/seed_live_demo.py --count 15 --extract
 
 eval:
 	./venv/bin/python evals/run_evals.py
