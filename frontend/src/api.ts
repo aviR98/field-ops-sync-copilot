@@ -214,3 +214,13 @@ export function mintDevToken(ctx: OperatorHeaders): Promise<{ access_token: stri
     body: JSON.stringify({ tenant_id: ctx.tenantId, role: ctx.role }),
   });
 }
+
+export function ingestRawEvent(
+  ctx: OperatorHeaders,
+  rawPayload: Record<string, unknown>
+): Promise<{ status: string; idempotency_key?: string; quarantine_id?: number; error_reason?: string }> {
+  return apiFetch("/ingest", ctx, {
+    method: "POST",
+    body: JSON.stringify(rawPayload),
+  });
+}

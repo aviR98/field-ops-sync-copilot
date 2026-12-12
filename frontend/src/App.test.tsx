@@ -202,9 +202,14 @@ describe("Ops Control Plane E2E Flows", () => {
     render(<App />);
 
     // 1. Live telemetry: Extract Insight opens inspector + Hybrid Search
-    await waitFor(() => expect(screen.getByText("BLR-WH-01")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getAllByText("BLR-WH-01").length).toBeGreaterThanOrEqual(1));
     await user.click(screen.getByRole("button", { name: "Extract Insight" }));
     await waitFor(() => expect(screen.getByText(/Freeze SKU bin\./i)).toBeInTheDocument());
+
+    // Quick Ingest Modal opens & sends preset event
+    await user.click(screen.getByRole("button", { name: /\+ Ingest Event/i }));
+    await user.click(screen.getByRole("button", { name: "Send Event" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
 
     const searchInput = screen.getByPlaceholderText(/Search SKU-90210/i);
     await user.type(searchInput, "SKU-90210");
