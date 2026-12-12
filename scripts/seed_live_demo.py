@@ -2,10 +2,70 @@
 
 import argparse
 import random
+import sys
 import time
 from typing import Any
 
 import httpx
+
+
+def _authenticate_demo_session(
+    client: httpx.Client,
+    *,
+    email: str,
+    tenant_id: str,
+    role: str,
+    passcode: str | None,
+) -> str:
+    """Authenticate via POST /auth/demo-login and attach Bearer token to client headers."""
+    payload: dict[str, Any] = {
+        "email": email,
+        "tenant_id": tenant_id,
+        "role": role,
+    }
+    if passcode:
+        payload["demo_passcode"] = passcode
+    auth_resp = client.post("/auth/demo-login", json=payload)
+    auth_resp.raise_for_status()
+    token = str(auth_resp.json()["access_token"])
+    client.headers["Authorization"] = f"Bearer {token}"
+    return token
+
+
+def _post_with_resilience(
+    client: httpx.Client,
+    path: str,
+    *,
+    json_body: dict[str, Any] | None,
+    auth_params: dict[str, Any],
+) -> httpx.Response | None:
+    """POST with auto-auth on HTTP 401 and clean handling of HTTP 429 rate/quota limits."""
+    did_auth_retry = False
+    while True:
+        resp = client.post(path, json=json_body) if json_body is not None else client.post(path)
+        if resp.status_code == 401 and not did_auth_retry:
+            did_auth_retry = True
+            _authenticate_demo_session(client, **auth_params)
+            continue
+        if resp.status_code == 429:
+            detail = ""
+            try:
+                detail = str(resp.json().get("detail", ""))
+            except ValueError:
+                detail = resp.text
+            if "quota exceeded" in detail.lower():
+                print(f"\n[STOPPED - HTTP 429] {detail}", file=sys.stderr)
+                return None
+            retry_after = int(resp.headers.get("Retry-After", "60") or "60")
+            wait_seconds = max(1, min(retry_after, 65))
+            print(
+                f"  [RATE LIMIT 429] Waiting {wait_seconds}s before retrying {path}...",
+                flush=True,
+            )
+            time.sleep(wait_seconds)
+            continue
+        resp.raise_for_status()
+        return resp
 
 
 def _build_demo_events(count: int, seed: int) -> list[tuple[str, dict[str, Any]]]:
@@ -84,12 +144,27 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tenant-id", default="default_tenant", help="X-Tenant-ID header value.")
     parser.add_argument("--role", default="ops_manager", help="X-Operator-Role header value.")
     parser.add_argument("--token", default="", help="Optional Bearer JWT token.")
+    parser.add_argument(
+        "--email",
+        default="ops@fieldops.local",
+        help="Email used if auto-authenticating via POST /auth/demo-login.",
+    )
+    parser.add_argument(
+        "--passcode",
+        default="",
+        help="Optional DEMO_PASSCODE when auto-authenticating via POST /auth/demo-login.",
+    )
     parser.add_argument("--count", type=int, default=12, help="Number of events to send.")
     parser.add_argument("--seed", type=int, default=42, help="Deterministic random seed.")
     parser.add_argument(
         "--extract",
         action="store_true",
         help="Also call POST /events/{id}/extract on newly ingested events.",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Print every event line even when --count > 50.",
     )
     return parser.parse_args()
 
@@ -106,6 +181,13 @@ def main() -> None:
         headers["Authorization"] = f"Bearer {args.token.strip()}"
 
     events = _build_demo_events(count=args.count, seed=args.seed)
+    verbose = args.verbose or args.count <= 50
+    auth_params: dict[str, Any] = {
+        "email": args.email,
+        "tenant_id": args.tenant_id,
+        "role": args.role,
+        "passcode": args.passcode.strip() or None,
+    }
     summary: dict[str, int] = {
         "ingested": 0,
         "duplicate_ignored": 0,
@@ -115,43 +197,82 @@ def main() -> None:
         "auto_approved": 0,
     }
 
-    with httpx.Client(base_url=args.base_url.rstrip("/"), headers=headers, timeout=15.0) as client:
-        health = client.get("/health")
-        health.raise_for_status()
-        print(f"Connected to {args.base_url} ({health.json()['service']})")
+    try:
+        with httpx.Client(
+            base_url=args.base_url.rstrip("/"),
+            headers=headers,
+            timeout=15.0,
+        ) as client:
+            health = client.get("/health")
+            health.raise_for_status()
+            print(f"Connected to {args.base_url} ({health.json()['service']})")
 
-        for kind, event in events:
-            resp = client.post("/ingest", json=event)
-            resp.raise_for_status()
-            body = resp.json()
-            status = body["status"]
-            summary[status] = summary.get(status, 0) + 1
-
-            if status == "ingested":
-                event_id = body["record"]["id"]
-                print(
-                    f"[200 INGESTED] event=#{event_id} kind={kind} "
-                    f"site={body['record']['site_code']}"
+            for idx, (kind, event) in enumerate(events, start=1):
+                resp = _post_with_resilience(
+                    client,
+                    "/ingest",
+                    json_body=event,
+                    auth_params=auth_params,
                 )
-                if args.extract:
-                    ext = client.post(f"/events/{event_id}/extract")
-                    ext.raise_for_status()
-                    ext_body = ext.json()
-                    review_status = ext_body["review_status"]
-                    summary["extracted"] += 1
-                    summary[review_status] = summary.get(review_status, 0) + 1
+                if resp is None:
+                    break
+                body = resp.json()
+                status = body["status"]
+                summary[status] = summary.get(status, 0) + 1
+
+                if status == "ingested":
+                    event_id = body["record"]["id"]
+                    if verbose:
+                        print(
+                            f"[200 INGESTED] event=#{event_id} kind={kind} "
+                            f"site={body['record']['site_code']}"
+                        )
+                    if args.extract:
+                        ext = _post_with_resilience(
+                            client,
+                            f"/events/{event_id}/extract",
+                            json_body=None,
+                            auth_params=auth_params,
+                        )
+                        if ext is None:
+                            break
+                        ext_body = ext.json()
+                        review_status = ext_body["review_status"]
+                        summary["extracted"] += 1
+                        summary[review_status] = summary.get(review_status, 0) + 1
+                        if verbose:
+                            print(
+                                f"  -> [EXTRACTED] insight=#{ext_body['id']} "
+                                f"pii_scrubbed={ext_body['pii_redacted_count']} "
+                                f"review_status={review_status}"
+                            )
+                elif status == "duplicate_ignored" and verbose:
+                    print(f"[200 DUPLICATE_IGNORED] key={body['idempotency_key']}")
+                elif status == "quarantined" and verbose:
                     print(
-                        f"  -> [EXTRACTED] insight=#{ext_body['id']} "
-                        f"pii_scrubbed={ext_body['pii_redacted_count']} "
-                        f"review_status={review_status}"
+                        f"[202 QUARANTINED] quarantine=#{body['quarantine_id']} "
+                        f"reason={body['error_reason']}"
                     )
-            elif status == "duplicate_ignored":
-                print(f"[200 DUPLICATE_IGNORED] key={body['idempotency_key']}")
-            elif status == "quarantined":
-                print(
-                    f"[202 QUARANTINED] quarantine=#{body['quarantine_id']} "
-                    f"reason={body['error_reason']}"
-                )
+
+                if not verbose and idx % 250 == 0:
+                    print(
+                        f"  Progress: {idx}/{len(events)} sent "
+                        f"(ingested={summary['ingested']}, "
+                        f"quarantined={summary['quarantined']})",
+                        flush=True,
+                    )
+    except httpx.ConnectError:
+        print(
+            f"Cannot reach {args.base_url}. Start the backend first with: make run",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    except httpx.HTTPStatusError as exc:
+        print(
+            f"HTTP {exc.response.status_code} from {exc.request.url}: {exc.response.text}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     print("\n=== Live Demo Seed Summary ===")
     for k, v in summary.items():

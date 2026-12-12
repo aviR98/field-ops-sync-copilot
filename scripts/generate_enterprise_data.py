@@ -87,6 +87,7 @@ class BenchmarkReport:
     caught_duplicates: int
     expected_corrupted: int
     quarantined_corrupted: int
+    unexpected_responses: int
     elapsed_seconds: float
     throughput_eps: float
 
@@ -317,6 +318,7 @@ def run_benchmark(
     caught_duplicates = 0
     expected_corrupted = 0
     quarantined_corrupted = 0
+    unexpected_responses = 0
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         resolved_url = database_url or f"sqlite:///{Path(tmp_dir) / 'benchmark.db'}"
@@ -358,6 +360,8 @@ def run_benchmark(
                         body = response.json()
                         if body.get("status") == "quarantined" and category == "corrupted":
                             quarantined_corrupted += 1
+                    else:
+                        unexpected_responses += 1
                 elapsed = time.perf_counter() - start
         finally:
             app.dependency_overrides.pop(get_db, None)
@@ -372,6 +376,7 @@ def run_benchmark(
         caught_duplicates=caught_duplicates,
         expected_corrupted=expected_corrupted,
         quarantined_corrupted=quarantined_corrupted,
+        unexpected_responses=unexpected_responses,
         elapsed_seconds=elapsed,
         throughput_eps=throughput,
     )
@@ -455,6 +460,8 @@ def main() -> None:
             f"202 Quarantined (Drift):  {report.quarantined_corrupted}/{report.expected_corrupted} "
             f"({report.quarantine_catch_rate:.2f}%)"
         )
+        if report.unexpected_responses:
+            print(f"Unexpected Responses:     {report.unexpected_responses}")
 
 
 if __name__ == "__main__":
