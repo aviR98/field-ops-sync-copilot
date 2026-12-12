@@ -1,5 +1,6 @@
 """SQLAlchemy ORM models for ingestion, quarantine, extraction, audit logs, and ERP outbox."""
 
+import secrets
 from datetime import datetime, timezone
 from typing import Any
 
@@ -223,8 +224,13 @@ class ErpSyncJob(Base):
     synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+def _default_webhook_secret() -> str:
+    """Generate a random per-tenant HMAC-SHA256 webhook signing secret."""
+    return f"whsec_{secrets.token_hex(24)}"
+
+
 class TenantConfig(Base):
-    """Per-tenant AI extraction thresholds, provider routing, and ERP webhook settings."""
+    """Per-tenant AI extraction thresholds, provider routing, and outbound sink settings."""
 
     __tablename__ = "tenant_configs"
 
@@ -238,6 +244,20 @@ class TenantConfig(Base):
     )
     llm_provider: Mapped[str] = mapped_column(String(32), nullable=False, default="heuristic")
     erp_webhook_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    sink_type: Mapped[str] = mapped_column(String(32), nullable=False, default="webhook")
+    webhook_signing_secret: Mapped[str] = mapped_column(
+        String(128),
+        nullable=False,
+        default=_default_webhook_secret,
+    )
+    target_postgres_dsn: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    target_table_name: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default="synced_work_orders",
+    )
+    slack_alert_webhook_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    monthly_event_quota: Mapped[int] = mapped_column(Integer, nullable=False, default=10000)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -347,6 +367,28 @@ class TenantSchemaDefinition(Base):
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     json_schema: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+    )
+
+
+class TenantUsage(Base):
+    """Monthly tenant usage counters for billing quota metering."""
+
+    __tablename__ = "tenant_usage"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "billing_month", name="uq_tenant_usage_tenant_month"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    billing_month: Mapped[str] = mapped_column(String(7), nullable=False, index=True)
+    events_ingested: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    events_quarantined: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    ai_extractions: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    erp_dispatches: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

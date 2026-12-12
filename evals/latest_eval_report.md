@@ -1,7 +1,7 @@
 # Golden-Dataset Evaluation Report (PASS)
 
 - **Dataset Size:** 50 examples
-- **P95 Extraction Latency:** 0.051 ms
+- **P95 Extraction Latency:** 0.055 ms
 
 | Metric | Score | Gate | Status |
 | --- | --- | --- | --- |

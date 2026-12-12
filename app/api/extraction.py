@@ -23,10 +23,12 @@ from app.security import (
     record_audit_log,
     require_roles,
 )
+from app.services.alerts import maybe_send_hitl_alert
 from app.services.erp_sync import enqueue_erp_sync
 from app.services.extractor import extract_work_order
 from app.services.pii_redactor import redact_pii
 from app.services.schema_templates import get_active_schema_definition
+from app.services.usage import record_tenant_usage
 
 router = APIRouter(tags=["extraction"])
 _extract_rate_limit = Depends(rate_limit("extract", "RATE_LIMIT_EXTRACT_PER_MIN", 120))
@@ -103,11 +105,25 @@ def extract_event_insight(
         )
         db.add(insight)
 
+    record_tenant_usage(db, context.tenant_id, ai_extractions=1)
     db.commit()
     db.refresh(insight)
     if insight.review_status == "auto_approved":
         enqueue_erp_sync(db, event=event, insight=insight)
         db.commit()
+    elif insight.review_status == "needs_review":
+        maybe_send_hitl_alert(
+            tenant_cfg.slack_alert_webhook_url,
+            tenant_id=context.tenant_id,
+            site_code=event.site_code,
+            event_id=event.id,
+            insight_id=insight.id,
+            redacted_notes=insight.redacted_notes,
+            structured_data=insight.structured_data,
+            confidence_score=insight.confidence_score,
+            financial_threshold_inr=tenant_cfg.financial_escalation_threshold_inr,
+            requires_human_review=True,
+        )
     logger.info(
         "Event insight extracted",
         extra={

@@ -42,6 +42,7 @@ def test_alembic_upgrade_and_downgrade_lifecycle(tmp_path: Path) -> None:
             "distributed_circuit_states",
             "distributed_rate_limits",
             "tenant_schema_definitions",
+            "tenant_usage",
             "alembic_version",
         }.issubset(tables)
         processed_cols = {col["name"] for col in inspector.get_columns("processed_events")}
@@ -66,5 +67,6 @@ def test_alembic_upgrade_and_downgrade_lifecycle(tmp_path: Path) -> None:
         assert "distributed_circuit_states" not in remaining
         assert "distributed_rate_limits" not in remaining
         assert "tenant_schema_definitions" not in remaining
+        assert "tenant_usage" not in remaining
     finally:
         engine_after.dispose()

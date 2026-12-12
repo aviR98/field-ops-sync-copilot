@@ -17,9 +17,15 @@ from app.models import (
     TenantApiKey,
     TenantConfig,
     TenantSchemaDefinition,
+    TenantUsage,
 )
 from app.services.hybrid_search import HybridSearchHit
-from app.url_guard import validate_safe_webhook_url
+from app.url_guard import (
+    mask_dsn,
+    validate_safe_postgres_dsn,
+    validate_safe_webhook_url,
+    validate_sql_identifier,
+)
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _MAX_PAYLOAD_DEPTH = 6
@@ -338,7 +344,7 @@ class DemoLoginResponse(BaseModel):
 
 
 class TenantConfigRecord(BaseModel):
-    """Serialized per-tenant AI extraction and ERP routing configuration."""
+    """Serialized per-tenant AI extraction and outbound sink configuration."""
 
     tenant_id: str
     display_name: str
@@ -346,24 +352,50 @@ class TenantConfigRecord(BaseModel):
     financial_escalation_threshold_inr: float = Field(ge=0.0)
     llm_provider: Literal["heuristic", "openai", "ollama"]
     erp_webhook_url: str | None = None
+    sink_type: Literal["webhook", "postgres_upsert", "mock"] = "webhook"
+    webhook_signing_secret: str = ""
+    target_postgres_dsn: str | None = None
+    has_target_postgres_dsn: bool = False
+    target_table_name: str = "synced_work_orders"
+    slack_alert_webhook_url: str | None = None
+    monthly_event_quota: int = 10000
     updated_at: str
 
 
 class TenantConfigUpdate(BaseModel):
-    """Payload to update per-tenant extraction thresholds, LLM provider, and ERP webhook."""
+    """Payload to update per-tenant extraction thresholds, LLM provider, and sink settings."""
 
     display_name: str | None = Field(default=None, min_length=1, max_length=128)
     auto_approve_confidence: float = Field(default=0.85, ge=0.0, le=1.0)
     financial_escalation_threshold_inr: float = Field(default=50000.0, ge=0.0)
     llm_provider: Literal["heuristic", "openai", "ollama"] = "heuristic"
     erp_webhook_url: str | None = Field(default=None, max_length=512)
+    sink_type: Literal["webhook", "postgres_upsert", "mock"] = "webhook"
+    target_postgres_dsn: str | None = Field(default=None, max_length=512)
+    target_table_name: str = Field(default="synced_work_orders", min_length=1, max_length=64)
+    slack_alert_webhook_url: str | None = Field(default=None, max_length=512)
+    monthly_event_quota: int = Field(default=10000, ge=100, le=10_000_000)
 
-    @field_validator("erp_webhook_url")
+    @field_validator("erp_webhook_url", "slack_alert_webhook_url")
     @classmethod
     def _validate_webhook_url(cls, value: str | None) -> str | None:
         if value is None or not value.strip():
             return None
         return validate_safe_webhook_url(value)
+
+    @field_validator("target_table_name")
+    @classmethod
+    def _validate_table_name(cls, value: str) -> str:
+        return validate_sql_identifier(value)
+
+    @field_validator("target_postgres_dsn")
+    @classmethod
+    def _validate_postgres_dsn(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        if "***" in value:
+            return value.strip()
+        return validate_safe_postgres_dsn(value)
 
 
 class TenantApiKeyCreateRequest(BaseModel):
@@ -495,6 +527,9 @@ def serialize_tenant_config(row: TenantConfig) -> TenantConfigRecord:
     provider: Literal["heuristic", "openai", "ollama"] = (
         row.llm_provider if row.llm_provider in ("heuristic", "openai", "ollama") else "heuristic"  # type: ignore[assignment]
     )
+    sink: Literal["webhook", "postgres_upsert", "mock"] = (
+        row.sink_type if row.sink_type in ("webhook", "postgres_upsert", "mock") else "webhook"  # type: ignore[assignment]
+    )
     return TenantConfigRecord(
         tenant_id=row.tenant_id,
         display_name=row.display_name,
@@ -502,6 +537,13 @@ def serialize_tenant_config(row: TenantConfig) -> TenantConfigRecord:
         financial_escalation_threshold_inr=row.financial_escalation_threshold_inr,
         llm_provider=provider,
         erp_webhook_url=row.erp_webhook_url,
+        sink_type=sink,
+        webhook_signing_secret=row.webhook_signing_secret,
+        target_postgres_dsn=mask_dsn(row.target_postgres_dsn),
+        has_target_postgres_dsn=bool(row.target_postgres_dsn),
+        target_table_name=row.target_table_name,
+        slack_alert_webhook_url=row.slack_alert_webhook_url,
+        monthly_event_quota=row.monthly_event_quota,
         updated_at=to_utc_iso(row.updated_at),
     )
 
@@ -660,5 +702,43 @@ def serialize_tenant_schema(row: TenantSchemaDefinition) -> TenantSchemaDefiniti
         description=row.description,
         json_schema=row.json_schema,
         is_active=row.is_active,
+        updated_at=to_utc_iso(row.updated_at),
+    )
+
+
+class TenantUsageResponse(BaseModel):
+    """Monthly tenant consumption vs plan quota."""
+
+    tenant_id: str
+    billing_month: str
+    events_ingested: int
+    events_quarantined: int
+    ai_extractions: int
+    erp_dispatches: int
+    monthly_event_quota: int
+    utilization_pct: float
+    updated_at: str
+
+
+class TestAlertResponse(BaseModel):
+    """Response returned by POST /tenant/test-alert."""
+
+    delivered: bool
+    detail: str
+
+
+def serialize_tenant_usage(row: TenantUsage, monthly_quota: int) -> TenantUsageResponse:
+    """Convert a TenantUsage ORM row and quota into a TenantUsageResponse."""
+    safe_quota = max(1, monthly_quota)
+    utilization = round((row.events_ingested / safe_quota) * 100.0, 2)
+    return TenantUsageResponse(
+        tenant_id=row.tenant_id,
+        billing_month=row.billing_month,
+        events_ingested=row.events_ingested,
+        events_quarantined=row.events_quarantined,
+        ai_extractions=row.ai_extractions,
+        erp_dispatches=row.erp_dispatches,
+        monthly_event_quota=monthly_quota,
+        utilization_pct=utilization,
         updated_at=to_utc_iso(row.updated_at),
     )

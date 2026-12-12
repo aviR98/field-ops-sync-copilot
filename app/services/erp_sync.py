@@ -11,13 +11,21 @@ from typing import Any, Literal
 
 import httpx
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import Column, DateTime, Float, MetaData, String, Table, Text, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
+from app.db import create_sqlalchemy_engine
 from app.logging_config import logger
 from app.models import ErpSyncJob, ExtractedInsight, ProcessedEvent, TenantConfig, utc_now
 from app.services.distributed_state import load_distributed_circuit, save_distributed_circuit
-from app.url_guard import validate_safe_webhook_url
+from app.services.usage import record_tenant_usage
+from app.url_guard import (
+    validate_safe_postgres_dsn,
+    validate_safe_webhook_url,
+    validate_sql_identifier,
+)
 
 CircuitState = Literal["closed", "open", "half_open"]
 _CSV_FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "@", "\t", "\r")
@@ -190,13 +198,114 @@ def enqueue_erp_sync(
     return job
 
 
-def _deliver_to_erp(job: ErpSyncJob, tenant_webhook_url: str | None = None) -> str:
-    """Deliver payload to SSRF-validated ERP webhook URL or local mock adapter."""
-    raw_url = (tenant_webhook_url or os.getenv("ERP_WEBHOOK_URL", "")).strip()
-    if raw_url:
+def _deliver_postgres_upsert(job: ErpSyncJob, tenant_cfg: TenantConfig | None) -> str:
+    """Idempotently upsert a verified ERP work order into a buyer's PostgreSQL/SQLite table."""
+    raw_dsn = (
+        (tenant_cfg.target_postgres_dsn if tenant_cfg else None)
+        or os.getenv("ERP_TARGET_POSTGRES_DSN", "")
+    ).strip()
+    if not raw_dsn:
+        raise RuntimeError("target_postgres_dsn must be configured for postgres_upsert sink")
+
+    safe_dsn = validate_safe_postgres_dsn(raw_dsn)
+    table_name = validate_sql_identifier(
+        tenant_cfg.target_table_name if tenant_cfg else "synced_work_orders"
+    )
+    payload = job.erp_payload
+    sku_codes_val = payload.get("sku_codes")
+    sku_text = (
+        ",".join(str(x) for x in sku_codes_val)
+        if isinstance(sku_codes_val, list)
+        else str(sku_codes_val or "")
+    )
+    synced_ts = utc_now()
+    target_engine = create_sqlalchemy_engine(safe_dsn)
+    try:
+        meta = MetaData()
+        sink_table = Table(
+            table_name,
+            meta,
+            Column("idempotency_key", String(255), primary_key=True),
+            Column("tenant_id", String(64), nullable=False),
+            Column("site_code", String(64), nullable=False),
+            Column("device_id", String(255), nullable=False),
+            Column("incident_category", String(64)),
+            Column("urgency", String(32)),
+            Column("sku_codes", Text),
+            Column("estimated_financial_impact_inr", Float),
+            Column("recommended_action", Text),
+            Column("redacted_notes", Text),
+            Column("confidence_score", Float),
+            Column("review_status", String(32)),
+            Column("payload_json", Text, nullable=False),
+            Column("synced_at", DateTime(timezone=True)),
+        )
+        row_values = {
+            "idempotency_key": job.idempotency_key,
+            "tenant_id": job.tenant_id,
+            "site_code": str(payload.get("site_code") or ""),
+            "device_id": str(payload.get("device_id") or ""),
+            "incident_category": str(payload.get("incident_category") or ""),
+            "urgency": str(payload.get("urgency") or ""),
+            "sku_codes": sku_text,
+            "estimated_financial_impact_inr": payload.get("estimated_financial_impact_inr"),
+            "recommended_action": str(payload.get("recommended_action") or ""),
+            "redacted_notes": str(payload.get("redacted_notes") or ""),
+            "confidence_score": payload.get("confidence_score"),
+            "review_status": str(payload.get("review_status") or ""),
+            "payload_json": json.dumps(payload, ensure_ascii=False),
+            "synced_at": synced_ts,
+        }
+        with target_engine.begin() as conn:
+            sink_table.create(bind=conn, checkfirst=True)
+            insert_fn = (
+                pg_insert if target_engine.dialect.name == "postgresql" else sqlite_insert
+            )
+            stmt = insert_fn(sink_table).values(**row_values)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["idempotency_key"],
+                set_={
+                    "incident_category": stmt.excluded.incident_category,
+                    "urgency": stmt.excluded.urgency,
+                    "sku_codes": stmt.excluded.sku_codes,
+                    "estimated_financial_impact_inr": (
+                        stmt.excluded.estimated_financial_impact_inr
+                    ),
+                    "recommended_action": stmt.excluded.recommended_action,
+                    "redacted_notes": stmt.excluded.redacted_notes,
+                    "confidence_score": stmt.excluded.confidence_score,
+                    "review_status": stmt.excluded.review_status,
+                    "payload_json": stmt.excluded.payload_json,
+                    "synced_at": stmt.excluded.synced_at,
+                },
+            )
+            conn.execute(stmt)
+    finally:
+        target_engine.dispose()
+
+    return f"PG-{table_name}-{job.idempotency_key}"
+
+
+def _deliver_to_erp(
+    job: ErpSyncJob,
+    tenant_webhook_url: str | None = None,
+    tenant_cfg: TenantConfig | None = None,
+) -> str:
+    """Deliver payload to configured sink (HMAC webhook, Postgres upsert, or local mock)."""
+    sink_type = (tenant_cfg.sink_type if tenant_cfg is not None else "webhook").strip().lower()
+    if sink_type == "postgres_upsert":
+        return _deliver_postgres_upsert(job, tenant_cfg)
+
+    raw_url = (
+        tenant_webhook_url
+        or (tenant_cfg.erp_webhook_url if tenant_cfg is not None else None)
+        or os.getenv("ERP_WEBHOOK_URL", "")
+    ).strip()
+    if sink_type != "mock" and raw_url:
         safe_url = validate_safe_webhook_url(raw_url)
         body_bytes = json.dumps(
             job.erp_payload,
+            sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=False,
         ).encode("utf-8")
@@ -204,9 +313,13 @@ def _deliver_to_erp(job: ErpSyncJob, tenant_webhook_url: str | None = None) -> s
             "Content-Type": "application/json",
             "Idempotency-Key": job.idempotency_key,
         }
-        signing_secret = os.getenv("ERP_WEBHOOK_SIGNING_SECRET", "").strip()
+        signing_secret = (
+            os.getenv("ERP_WEBHOOK_SIGNING_SECRET", "").strip()
+            or (tenant_cfg.webhook_signing_secret if tenant_cfg is not None else "").strip()
+        )
         if signing_secret:
             sig = hmac.new(signing_secret.encode("utf-8"), body_bytes, hashlib.sha256).hexdigest()
+            headers["X-FieldOps-Signature"] = f"sha256={sig}"
             headers["X-Webhook-Signature"] = f"sha256={sig}"
 
         response = httpx.post(
@@ -278,7 +391,11 @@ def dispatch_pending_erp_syncs(
         processed += 1
         job.attempt_count += 1
         try:
-            erp_ref = _deliver_to_erp(job, tenant_webhook_url=tenant_webhook_url)
+            erp_ref = _deliver_to_erp(
+                job,
+                tenant_webhook_url=tenant_webhook_url,
+                tenant_cfg=tenant_cfg,
+            )
             job.status = "synced"
             job.external_erp_ref = erp_ref
             job.last_error = None
@@ -299,6 +416,8 @@ def dispatch_pending_erp_syncs(
                 job.next_retry_at = now + timedelta(seconds=backoff_secs)
                 retried += 1
 
+    if synced > 0:
+        record_tenant_usage(db, tenant_id, erp_dispatches=synced)
     save_distributed_circuit(
         tenant_id,
         breaker.consecutive_failures,

@@ -96,3 +96,101 @@ def validate_safe_webhook_url(raw_url: str, *, resolve_dns: bool = True) -> str:
         raise ValueError("Webhook host resolves to a non-public or restricted IP address")
 
     return cleaned
+
+
+_SAFE_SQL_IDENT_RE = None
+
+
+def validate_sql_identifier(identifier: str) -> str:
+    """Strictly allowlist SQL table/column identifiers against injection."""
+    import re
+
+    global _SAFE_SQL_IDENT_RE
+    if _SAFE_SQL_IDENT_RE is None:
+        _SAFE_SQL_IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,63}$")
+    cleaned = identifier.strip()
+    if not _SAFE_SQL_IDENT_RE.match(cleaned):
+        raise ValueError(
+            "SQL table name must start with a letter/underscore and contain only [a-zA-Z0-9_]"
+        )
+    return cleaned
+
+
+def validate_safe_postgres_dsn(raw_dsn: str, *, resolve_dns: bool = True) -> str:
+    """Validate an outbound customer DB DSN (SSRF checks on Postgres; SQLite only in non-prod)."""
+    cleaned = raw_dsn.strip()
+    if not cleaned:
+        raise ValueError("Target database DSN cannot be empty")
+
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+
+    app_env = (os.getenv("APP_ENV") or os.getenv("ENVIRONMENT") or "").strip().lower()
+    is_prod = app_env in ("prod", "production", "staging")
+
+    if scheme == "sqlite":
+        if is_prod:
+            raise ValueError("SQLite target DSN is disabled in staging/production")
+        return cleaned
+
+    if not scheme.startswith("postgres"):
+        raise ValueError("Target DSN must use postgresql:// or postgresql+psycopg://")
+
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not hostname:
+        raise ValueError("Postgres DSN must include a valid hostname")
+
+    raw_allowlist = os.getenv("ERP_WEBHOOK_ALLOWED_HOSTS", "").strip()
+    allowed_hosts = {h.strip().lower() for h in raw_allowlist.split(",") if h.strip()}
+
+    if hostname not in allowed_hosts:
+        if hostname in _BLOCKED_HOSTNAMES or any(
+            hostname.endswith(sfx) for sfx in _BLOCKED_SUFFIXES
+        ):
+            raise ValueError(f"Postgres host '{hostname}' is a restricted internal hostname")
+        if "." not in hostname:
+            raise ValueError("Postgres host cannot target internal single-label hostnames")
+
+    try:
+        ip_literal = ipaddress.ip_address(hostname)
+    except ValueError:
+        ip_literal = None
+
+    if ip_literal is not None:
+        if not _is_public_ip(ip_literal):
+            raise ValueError("Postgres DSN cannot target loopback, private, or link-local IPs")
+        return cleaned
+
+    if not resolve_dns or hostname in allowed_hosts:
+        return cleaned
+
+    port = parsed.port or 5432
+    try:
+        addr_info = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError(f"Postgres host '{hostname}' could not be resolved safely") from exc
+
+    for entry in addr_info:
+        sockaddr = entry[4]
+        if not sockaddr:
+            continue
+        ip_str = str(sockaddr[0]).split("%")[0]
+        if not _is_public_ip(ipaddress.ip_address(ip_str)):
+            raise ValueError("Postgres host resolves to a restricted non-public IP")
+
+    return cleaned
+
+
+def mask_dsn(raw_dsn: str | None) -> str | None:
+    """Redact embedded passwords when serializing stored target DSNs for API responses."""
+    if not raw_dsn:
+        return None
+    if raw_dsn.startswith("sqlite"):
+        return raw_dsn
+    parsed = urlsplit(raw_dsn)
+    host_part = parsed.hostname or ""
+    if parsed.port:
+        host_part = f"{host_part}:{parsed.port}"
+    user_part = f"{parsed.username}:***@" if parsed.username else ""
+    query_part = f"?{parsed.query}" if parsed.query else ""
+    return f"{parsed.scheme}://{user_part}{host_part}{parsed.path}{query_part}"

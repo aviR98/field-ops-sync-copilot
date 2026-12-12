@@ -97,6 +97,36 @@ def init_db(bind_engine: Engine | None = None) -> None:
             )
             with target_engine.begin() as conn:
                 conn.execute(text(exp_sql))
+    if inspector.has_table("tenant_configs"):
+        tc_cols = {col["name"] for col in inspector.get_columns("tenant_configs")}
+        tc_additions = {
+            "sink_type": (
+                "ALTER TABLE tenant_configs ADD COLUMN sink_type VARCHAR(32) "
+                "NOT NULL DEFAULT 'webhook'"
+            ),
+            "webhook_signing_secret": (
+                "ALTER TABLE tenant_configs ADD COLUMN webhook_signing_secret VARCHAR(128) "
+                "NOT NULL DEFAULT 'whsec_local_dev'"
+            ),
+            "target_postgres_dsn": (
+                "ALTER TABLE tenant_configs ADD COLUMN target_postgres_dsn VARCHAR(512)"
+            ),
+            "target_table_name": (
+                "ALTER TABLE tenant_configs ADD COLUMN target_table_name VARCHAR(64) "
+                "NOT NULL DEFAULT 'synced_work_orders'"
+            ),
+            "slack_alert_webhook_url": (
+                "ALTER TABLE tenant_configs ADD COLUMN slack_alert_webhook_url VARCHAR(512)"
+            ),
+            "monthly_event_quota": (
+                "ALTER TABLE tenant_configs ADD COLUMN monthly_event_quota INTEGER "
+                "NOT NULL DEFAULT 10000"
+            ),
+        }
+        for col_name, ddl in tc_additions.items():
+            if col_name not in tc_cols:
+                with target_engine.begin() as conn:
+                    conn.execute(text(ddl))
 
 
 def get_db() -> Generator[Session, None, None]:

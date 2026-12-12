@@ -35,6 +35,7 @@ from app.security import (
 )
 from app.services.hybrid_search import compute_event_embedding
 from app.services.pii_redactor import redact_json_values, redact_pii
+from app.services.usage import record_tenant_usage
 
 router = APIRouter(tags=["ingestion"])
 MAX_BATCH_BYTES = 1_048_576
@@ -197,6 +198,7 @@ async def ingest_audit_event(
             created_at=utc_now(),
         )
         db.add(quarantined)
+        record_tenant_usage(db, context.tenant_id, events_quarantined=1)
         db.commit()
         db.refresh(quarantined)
         logger.warning(
@@ -218,6 +220,9 @@ async def ingest_audit_event(
         return JSONResponse(status_code=202, content=body.model_dump())
 
     status, row = persist_audit_event(db, event, tenant_id=context.tenant_id)
+    if status == "ingested":
+        record_tenant_usage(db, context.tenant_id, events_ingested=1)
+        db.commit()
     serialized = serialize_processed(row)
     log_message = (
         "Duplicate audit event ignored" if status == "duplicate_ignored" else "Audit event ingested"
@@ -467,6 +472,15 @@ async def ingest_batch_events(
             ingested += 1
         else:
             duplicate_ignored += 1
+
+    if ingested > 0 or quarantined > 0:
+        record_tenant_usage(
+            db,
+            context.tenant_id,
+            events_ingested=ingested,
+            events_quarantined=quarantined,
+        )
+        db.commit()
 
     logger.info(
         "Batch ingest completed",

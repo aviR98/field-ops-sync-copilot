@@ -20,10 +20,13 @@ from app.schemas import (
     TenantSchemasResponse,
     TenantSchemaTemplateInfo,
     TenantSchemaUpdateRequest,
+    TenantUsageResponse,
+    TestAlertResponse,
     serialize_api_key,
     serialize_operator_user,
     serialize_tenant_config,
     serialize_tenant_schema,
+    serialize_tenant_usage,
 )
 from app.security import (
     OperatorContext,
@@ -33,11 +36,13 @@ from app.security import (
     record_audit_log,
     require_roles,
 )
+from app.services.alerts import maybe_send_hitl_alert
 from app.services.schema_templates import (
     VERTICAL_TEMPLATES,
     activate_tenant_schema,
     get_active_schema_definition,
 )
+from app.services.usage import get_or_default_tenant_usage
 
 router = APIRouter(prefix="/tenant", tags=["tenant"])
 MAX_ACTIVE_API_KEYS_PER_TENANT = 25
@@ -55,6 +60,12 @@ def get_or_default_tenant_config(db: Session, tenant_id: str) -> TenantConfig:
         financial_escalation_threshold_inr=50000.0,
         llm_provider="heuristic",
         erp_webhook_url=None,
+        sink_type="webhook",
+        webhook_signing_secret=f"whsec_{secrets.token_hex(24)}",
+        target_postgres_dsn=None,
+        target_table_name="synced_work_orders",
+        slack_alert_webhook_url=None,
+        monthly_event_quota=10000,
         updated_at=utc_now(),
     )
 
@@ -76,7 +87,9 @@ def update_tenant_config(
 ) -> TenantConfigRecord:
     """Upsert per-tenant extraction thresholds, LLM provider, and ERP webhook settings."""
     row = db.get(TenantConfig, context.tenant_id)
+    incoming_dsn = payload.target_postgres_dsn
     if row is None:
+        resolved_dsn = None if (incoming_dsn and "***" in incoming_dsn) else incoming_dsn
         row = TenantConfig(
             tenant_id=context.tenant_id,
             display_name=payload.display_name or context.tenant_id,
@@ -84,6 +97,12 @@ def update_tenant_config(
             financial_escalation_threshold_inr=payload.financial_escalation_threshold_inr,
             llm_provider=payload.llm_provider,
             erp_webhook_url=payload.erp_webhook_url,
+            sink_type=payload.sink_type,
+            webhook_signing_secret=f"whsec_{secrets.token_hex(24)}",
+            target_postgres_dsn=resolved_dsn,
+            target_table_name=payload.target_table_name,
+            slack_alert_webhook_url=payload.slack_alert_webhook_url,
+            monthly_event_quota=payload.monthly_event_quota,
             updated_at=utc_now(),
         )
         db.add(row)
@@ -94,6 +113,12 @@ def update_tenant_config(
         row.financial_escalation_threshold_inr = payload.financial_escalation_threshold_inr
         row.llm_provider = payload.llm_provider
         row.erp_webhook_url = payload.erp_webhook_url
+        row.sink_type = payload.sink_type
+        if incoming_dsn is None or "***" not in incoming_dsn:
+            row.target_postgres_dsn = incoming_dsn
+        row.target_table_name = payload.target_table_name
+        row.slack_alert_webhook_url = payload.slack_alert_webhook_url
+        row.monthly_event_quota = payload.monthly_event_quota
         row.updated_at = utc_now()
 
     record_audit_log(
@@ -106,6 +131,8 @@ def update_tenant_config(
             "auto_approve_confidence": row.auto_approve_confidence,
             "financial_escalation_threshold_inr": row.financial_escalation_threshold_inr,
             "llm_provider": row.llm_provider,
+            "sink_type": row.sink_type,
+            "monthly_event_quota": row.monthly_event_quota,
         },
     )
     db.commit()
@@ -319,4 +346,76 @@ def update_tenant_schema(
     return TenantSchemasResponse(
         active_schema=serialize_tenant_schema(row),
         available_templates=_available_template_infos(),
+    )
+
+
+@router.get("/usage", response_model=TenantUsageResponse)
+def get_tenant_usage(
+    context: OperatorContext = Depends(get_operator_context),
+    db: Session = Depends(get_db),
+) -> TenantUsageResponse:
+    """Return current billing month usage metrics and quota utilization percentage."""
+    cfg = get_or_default_tenant_config(db, context.tenant_id)
+    usage = get_or_default_tenant_usage(db, context.tenant_id)
+    return serialize_tenant_usage(usage, cfg.monthly_event_quota)
+
+
+@router.post("/config/rotate-signing-secret", response_model=TenantConfigRecord)
+def rotate_webhook_signing_secret(
+    context: OperatorContext = Depends(require_roles("ops_manager", "admin")),
+    db: Session = Depends(get_db),
+) -> TenantConfigRecord:
+    """Rotate the per-tenant HMAC-SHA256 webhook signing secret."""
+    row = db.get(TenantConfig, context.tenant_id)
+    if row is None:
+        row = get_or_default_tenant_config(db, context.tenant_id)
+        db.add(row)
+    row.webhook_signing_secret = f"whsec_{secrets.token_hex(24)}"
+    row.updated_at = utc_now()
+
+    record_audit_log(
+        db=db,
+        context=context,
+        action="webhook_secret_rotated",
+        resource_type="tenant_configs",
+        resource_id=context.tenant_id,
+        details={"secret_prefix": row.webhook_signing_secret[:10]},
+    )
+    db.commit()
+    db.refresh(row)
+    return serialize_tenant_config(row)
+
+
+@router.post("/test-alert", response_model=TestAlertResponse)
+def send_test_hitl_alert(
+    context: OperatorContext = Depends(require_roles("ops_manager", "admin")),
+    db: Session = Depends(get_db),
+) -> TestAlertResponse:
+    """Send a test Slack/Teams Block Kit alert using the configured tenant webhook."""
+    cfg = get_or_default_tenant_config(db, context.tenant_id)
+    if not cfg.slack_alert_webhook_url:
+        raise HTTPException(
+            status_code=400,
+            detail="slack_alert_webhook_url is not configured for this workspace",
+        )
+    delivered = maybe_send_hitl_alert(
+        cfg.slack_alert_webhook_url,
+        tenant_id=context.tenant_id,
+        site_code="DEMO-SITE-01",
+        event_id=0,
+        insight_id=0,
+        redacted_notes="Test escalation alert from Field Ops & Legacy ERP Sync Copilot.",
+        structured_data={
+            "incident_category": "inventory_shrinkage",
+            "urgency": "critical",
+            "estimated_financial_impact_inr": 75000.0,
+        },
+        confidence_score=0.92,
+        financial_threshold_inr=cfg.financial_escalation_threshold_inr,
+        requires_human_review=True,
+        force_test=True,
+    )
+    return TestAlertResponse(
+        delivered=delivered,
+        detail="Test alert delivered" if delivered else "Test alert delivery failed",
     )
