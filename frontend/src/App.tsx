@@ -120,6 +120,7 @@ export default function App() {
     "webhook"
   );
   const [cfgSigningSecret, setCfgSigningSecret] = useState("");
+  const [revealedSigningSecret, setRevealedSigningSecret] = useState<string | null>(null);
   const [cfgTargetDsn, setCfgTargetDsn] = useState("");
   const [cfgTargetTable, setCfgTargetTable] = useState("synced_work_orders");
   const [cfgSlackUrl, setCfgSlackUrl] = useState("");
@@ -135,6 +136,7 @@ export default function App() {
   const [revealedRawKey, setRevealedRawKey] = useState<string | null>(null);
 
   const [banner, setBanner] = useState<{ kind: "info" | "error"; text: string } | null>(null);
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [showIngestModal, setShowIngestModal] = useState(false);
   const [ingestDraft, setIngestDraft] = useState("");
 
@@ -247,12 +249,19 @@ export default function App() {
             return next;
           });
         } else if (targetTab === "review") {
-          const [m, rq] = await Promise.all([
+          const [m, rq, cfg] = await Promise.all([
             fetchMetrics(ctx, signal),
             fetchReviewQueue(ctx, "needs_review", signal),
+            role === "ops_manager" || role === "admin"
+              ? fetchTenantConfig(ctx, signal)
+              : Promise.resolve(null),
           ]);
           setMetrics(m);
           setReviewItems(rq.items);
+          if (cfg) {
+            setCfgConfidence(String(cfg.auto_approve_confidence));
+            setCfgThresholdInr(String(cfg.financial_escalation_threshold_inr));
+          }
         } else if (targetTab === "erp") {
           const [m, erp] = await Promise.all([
             fetchMetrics(ctx, signal),
@@ -293,6 +302,17 @@ export default function App() {
         }
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
+        if (err instanceof Error && err.message.startsWith("HTTP 401:")) {
+          if (typeof window !== "undefined") {
+            window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
+            window.localStorage.removeItem(SESSION_STORAGE_KEY);
+          }
+          setSessionNotice(
+            "Your session expired or the backend restarted. Please sign in again."
+          );
+          setSession(null);
           return;
         }
         setBanner({
@@ -499,6 +519,7 @@ export default function App() {
     setSelectedQuarantineId(null);
     setSearchHits(null);
     setRevealedRawKey(null);
+    setSessionNotice(null);
     setBanner({
       kind: "info",
       text: `Signed in as ${nextSession.user.email} (${nextSession.user.tenant_id}).`,
@@ -531,7 +552,9 @@ export default function App() {
     setApiKeys([]);
     setPatchDrafts({});
     setRevealedRawKey(null);
+    setRevealedSigningSecret(null);
     setBanner(null);
+    setSessionNotice(null);
     switchTab("telemetry");
     setSession(null);
   }
@@ -598,6 +621,9 @@ export default function App() {
         monthly_event_quota: Number(cfgMonthlyQuota) || 10000,
       });
       setCfgSigningSecret(updated.webhook_signing_secret ?? cfgSigningSecret);
+      if (updated.revealed_webhook_signing_secret) {
+        setRevealedSigningSecret(updated.revealed_webhook_signing_secret);
+      }
       setBanner({
         kind: "info",
         text: `Workspace extraction & sink policy saved for ${tenantId}.`,
@@ -632,6 +658,7 @@ export default function App() {
     try {
       const updated = await rotateWebhookSigningSecret(ctx);
       setCfgSigningSecret(updated.webhook_signing_secret);
+      setRevealedSigningSecret(updated.revealed_webhook_signing_secret ?? null);
       setBanner({
         kind: "info",
         text: "Webhook HMAC-SHA256 signing secret rotated.",
@@ -696,7 +723,12 @@ export default function App() {
   }
 
   if (!session) {
-    return <LoginGate onAuthenticated={handleAuthenticated} />;
+    return (
+      <LoginGate
+        onAuthenticated={handleAuthenticated}
+        sessionNotice={sessionNotice}
+      />
+    );
   }
 
   return (
@@ -789,6 +821,8 @@ export default function App() {
             <ReviewQueueView
               tenantId={tenantId}
               items={reviewItems}
+              confidenceCutoff={Number(cfgConfidence) || 0.85}
+              financialThresholdInr={Number(cfgThresholdInr) || 50000}
               onDecision={(id, decision) => void handleDecision(id, decision)}
             />
           )}
@@ -821,6 +855,7 @@ export default function App() {
               cfgSlackUrl={cfgSlackUrl}
               cfgMonthlyQuota={cfgMonthlyQuota}
               cfgSigningSecret={cfgSigningSecret}
+              revealedSigningSecret={revealedSigningSecret}
               onCfgDisplayNameChange={setCfgDisplayName}
               onCfgConfidenceChange={setCfgConfidence}
               onCfgThresholdInrChange={setCfgThresholdInr}

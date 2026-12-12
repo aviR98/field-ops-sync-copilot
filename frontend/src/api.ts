@@ -118,6 +118,7 @@ export interface TenantConfigRecord {
   erp_webhook_url: string | null;
   sink_type: "webhook" | "postgres_upsert" | "mock";
   webhook_signing_secret: string;
+  revealed_webhook_signing_secret?: string | null;
   target_postgres_dsn: string | null;
   has_target_postgres_dsn: boolean;
   target_table_name: string;

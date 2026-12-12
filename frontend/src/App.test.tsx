@@ -237,7 +237,8 @@ describe("Ops Control Plane E2E Flows", () => {
               llm_provider: "heuristic",
               erp_webhook_url: null,
               sink_type: "webhook",
-              webhook_signing_secret: "whsec_demo_secret_123",
+              webhook_signing_secret: "whsec_••••••••_123",
+              revealed_webhook_signing_secret: null,
               target_postgres_dsn: null,
               has_target_postgres_dsn: false,
               target_table_name: "synced_work_orders",
@@ -356,7 +357,8 @@ describe("Ops Control Plane E2E Flows", () => {
               llm_provider: "heuristic",
               erp_webhook_url: null,
               sink_type: "webhook",
-              webhook_signing_secret: "whsec_rotated_secret_999",
+              webhook_signing_secret: "whsec_••••••••_999",
+              revealed_webhook_signing_secret: "whsec_rotated_secret_999",
               target_postgres_dsn: null,
               has_target_postgres_dsn: false,
               target_table_name: "synced_work_orders",
@@ -543,7 +545,7 @@ describe("Ops Control Plane E2E Flows", () => {
       expect(screen.getByLabelText("Financial Escalation Threshold (INR)")).toHaveValue(50000)
     );
     expect(screen.getByText(/42 \/ 10000/i)).toBeInTheDocument();
-    expect(screen.getByText(/whsec_demo_secret_123/i)).toBeInTheDocument();
+    expect(screen.getByText(/whsec_••••••••_123/i)).toBeInTheDocument();
 
     await user.click(
       screen.getByRole("button", { name: /Activate Field Asset Maintenance & CMMS Dispatch/i })
@@ -572,5 +574,37 @@ describe("Ops Control Plane E2E Flows", () => {
     await waitFor(() =>
       expect(screen.getByText("fops_live_secret_token_once")).toBeInTheDocument()
     );
+  });
+
+  it("clears stale session and returns to LoginGate on HTTP 401", async () => {
+    window.sessionStorage.setItem(
+      "field_ops_demo_session",
+      JSON.stringify({
+        access_token: "stale-jwt-token",
+        token_type: "bearer",
+        expires_in: 3600,
+        user: {
+          email: "ops.blr@fieldops.demo",
+          tenant_id: "default_tenant",
+          role: "ops_manager",
+        },
+      })
+    );
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({ detail: "Invalid or expired Bearer token: Signature verification failed" }),
+          { status: 401 }
+        )
+      )
+    );
+
+    render(<App />);
+    await waitFor(() =>
+      expect(
+        screen.getByText(/Your session expired or the backend restarted/i)
+      ).toBeInTheDocument()
+    );
+    expect(window.sessionStorage.getItem("field_ops_demo_session")).toBeNull();
   });
 });

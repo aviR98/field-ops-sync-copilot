@@ -31,6 +31,7 @@ interface SettingsViewProps {
   cfgSlackUrl: string;
   cfgMonthlyQuota: string;
   cfgSigningSecret: string;
+  revealedSigningSecret: string | null;
   onCfgDisplayNameChange: (val: string) => void;
   onCfgConfidenceChange: (val: string) => void;
   onCfgThresholdInrChange: (val: string) => void;
@@ -72,6 +73,7 @@ export function SettingsView({
   cfgSlackUrl,
   cfgMonthlyQuota,
   cfgSigningSecret,
+  revealedSigningSecret,
   onCfgDisplayNameChange,
   onCfgConfidenceChange,
   onCfgThresholdInrChange,
@@ -347,6 +349,9 @@ export function SettingsView({
                     onChange={(e) => onCfgTargetDsnChange(e.target.value)}
                     className="h-8 w-full rounded-md border border-zinc-200/90 bg-white px-2.5 font-mono text-xs text-zinc-900 outline-none focus:border-zinc-900"
                   />
+                  <span className="block text-[11px] font-normal text-zinc-400">
+                    Passwords are masked on read; re-enter full DSN with credentials to modify.
+                  </span>
                 </label>
 
                 <label className="block space-y-1 text-xs font-medium text-zinc-700">
@@ -385,22 +390,33 @@ export function SettingsView({
                 </label>
               </div>
 
-              {cfgSigningSecret && (
+              <div className="space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-zinc-200/80 bg-zinc-50/70 px-3 py-2 text-xs">
                   <div className="flex min-w-0 items-center gap-2">
                     <Shield className="h-3.5 w-3.5 shrink-0 text-zinc-500" strokeWidth={1.5} />
                     <span className="font-medium text-zinc-700">
                       HMAC-SHA256 Secret (X-FieldOps-Signature):
                     </span>
-                    <span className="truncate font-mono text-zinc-900">{cfgSigningSecret}</span>
-                    <CopyButton value={cfgSigningSecret} label="Copy signing secret" />
+                    <span className="truncate font-mono text-zinc-900">
+                      {cfgSigningSecret || "Provisioned on first save"}
+                    </span>
                   </div>
                   <Button variant="secondary" size="sm" onClick={onRotateSecret}>
                     <RefreshCw className="h-3 w-3" strokeWidth={1.5} />
                     <span>Rotate Secret</span>
                   </Button>
                 </div>
-              )}
+
+                {revealedSigningSecret && (
+                  <div className="flex items-center justify-between gap-2 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
+                    <div className="min-w-0 truncate">
+                      <strong>New Signing Secret (copy once):</strong>{" "}
+                      <span className="font-mono">{revealedSigningSecret}</span>
+                    </div>
+                    <CopyButton value={revealedSigningSecret} label="Copy signing secret" />
+                  </div>
+                )}
+              </div>
 
               <div className="flex flex-wrap items-center gap-2 pt-1">
                 <Button type="submit" variant="primary" size="md">

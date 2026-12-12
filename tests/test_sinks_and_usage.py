@@ -49,8 +49,8 @@ def test_per_tenant_hmac_webhook_signature_and_secret_rotation(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Webhook sink signs canonical body using per-tenant webhook_signing_secret."""
-    monkeypatch.delenv("ERP_WEBHOOK_SIGNING_SECRET", raising=False)
+    """Tenant secret beats global env fallback, masks on GET, and reveals once on create/rotate."""
+    monkeypatch.setenv("ERP_WEBHOOK_SIGNING_SECRET", "global-fallback-must-not-win")
     monkeypatch.setattr(
         "app.url_guard.socket.getaddrinfo",
         lambda *_a, **_kw: [(2, 1, 6, "", ("93.184.216.34", 443))],
@@ -66,13 +66,22 @@ def test_per_tenant_hmac_webhook_signature_and_secret_rotation(
         },
     )
     assert cfg.status_code == 200
-    secret_v1 = cfg.json()["webhook_signing_secret"]
+    secret_v1 = cfg.json()["revealed_webhook_signing_secret"]
     assert secret_v1.startswith("whsec_")
+    assert "••••••••" in cfg.json()["webhook_signing_secret"]
+
+    # Normal GET /tenant/config never reveals the raw signing secret
+    read_cfg = client.get("/tenant/config", headers=headers)
+    assert read_cfg.status_code == 200
+    assert read_cfg.json()["revealed_webhook_signing_secret"] is None
+    assert "••••••••" in read_cfg.json()["webhook_signing_secret"]
+    assert secret_v1 not in read_cfg.json()["webhook_signing_secret"]
 
     rotated = client.post("/tenant/config/rotate-signing-secret", headers=headers)
     assert rotated.status_code == 200
-    secret_v2 = rotated.json()["webhook_signing_secret"]
+    secret_v2 = rotated.json()["revealed_webhook_signing_secret"]
     assert secret_v2 != secret_v1
+    assert "••••••••" in rotated.json()["webhook_signing_secret"]
 
     captured: list[dict[str, Any]] = []
 
@@ -119,12 +128,23 @@ def test_per_tenant_hmac_webhook_signature_and_secret_rotation(
 def test_postgres_upsert_sink_writes_idempotently_into_buyer_table(
     client: TestClient,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """postgres_upsert sink creates target_table_name and performs ON CONFLICT upsert."""
+    """postgres_upsert requires ALLOW_SQLITE_SINK for local SQLite and blocks altered *** DSNs."""
     buyer_db = tmp_path / "buyer_warehouse.db"
     buyer_dsn = f"sqlite:///{buyer_db}"
     headers = {"X-Tenant-ID": "upsert_co", "X-Operator-Role": "ops_manager"}
 
+    # SQLite target sink is disabled by default unless ALLOW_SQLITE_SINK=true
+    monkeypatch.delenv("ALLOW_SQLITE_SINK", raising=False)
+    blocked_sqlite = client.put(
+        "/tenant/config",
+        headers=headers,
+        json={"sink_type": "postgres_upsert", "target_postgres_dsn": buyer_dsn},
+    )
+    assert blocked_sqlite.status_code == 422
+
+    monkeypatch.setenv("ALLOW_SQLITE_SINK", "true")
     cfg = client.put(
         "/tenant/config",
         headers=headers,
@@ -136,6 +156,17 @@ def test_postgres_upsert_sink_writes_idempotently_into_buyer_table(
     )
     assert cfg.status_code == 200
     assert cfg.json()["has_target_postgres_dsn"] is True
+
+    # Altered masked *** Postgres DSN cannot bypass SSRF validation or drop host edits
+    altered_masked = client.put(
+        "/tenant/config",
+        headers=headers,
+        json={
+            "sink_type": "postgres_upsert",
+            "target_postgres_dsn": "postgresql+psycopg://user:***@127.0.0.1:5432/erp",
+        },
+    )
+    assert altered_masked.status_code == 422
 
     ev = client.post(
         "/ingest",
@@ -266,3 +297,58 @@ def test_slack_hitl_alert_and_usage_metering(
     assert u_data["erp_dispatches"] == 1
     assert u_data["monthly_event_quota"] == 500
     assert u_data["utilization_pct"] == 0.4
+
+
+def test_monthly_event_quota_blocks_excess_new_events_but_allows_idempotent_retries(
+    client: TestClient,
+) -> None:
+    """Exceeding monthly_event_quota blocks new writes/quarantines with 429 while replays pass."""
+    headers = {"X-Tenant-ID": "quota_co", "X-Operator-Role": "ops_manager"}
+    cfg = client.put(
+        "/tenant/config",
+        headers=headers,
+        json={"monthly_event_quota": 100},
+    )
+    assert cfg.status_code == 200
+
+    # Ingest 100 events in one batch (exact quota limit)
+    batch_payload = [
+        {
+            "idempotency_key": f"quota-evt-{i}",
+            "device_id": "zebra-q1",
+            "site_code": "BLR-WH-01",
+            "raw_notes": "Routine barcode scan.",
+            "payload": {"idx": i},
+        }
+        for i in range(100)
+    ]
+    batch_res = client.post("/ingest/batch", headers=headers, json=batch_payload)
+    assert batch_res.status_code == 200
+    assert batch_res.json()["ingested"] == 100
+
+    # Idempotent retry of existing key still succeeds at 100% quota
+    retry_res = client.post("/ingest", headers=headers, json=batch_payload[0])
+    assert retry_res.status_code == 200
+    assert retry_res.json()["status"] == "duplicate_ignored"
+
+    # 101st new event is rejected with HTTP 429
+    over_res = client.post(
+        "/ingest",
+        headers=headers,
+        json={
+            "idempotency_key": "quota-evt-over",
+            "device_id": "zebra-q1",
+            "site_code": "BLR-WH-01",
+            "raw_notes": "Overflow event.",
+            "payload": {},
+        },
+    )
+    assert over_res.status_code == 429
+
+    # Schema-drifted payload past quota is also rejected with 429
+    over_quarantine = client.post(
+        "/ingest",
+        headers=headers,
+        json={"idempotency_key": "quota-bad-over", "device_id": "legacy"},
+    )
+    assert over_quarantine.status_code == 429

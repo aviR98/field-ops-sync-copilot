@@ -3,7 +3,7 @@
 import ipaddress
 import os
 import socket
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 _BLOCKED_HOSTNAMES: frozenset[str] = frozenset(
     {
@@ -129,8 +129,18 @@ def validate_safe_postgres_dsn(raw_dsn: str, *, resolve_dns: bool = True) -> str
     is_prod = app_env in ("prod", "production", "staging")
 
     if scheme == "sqlite":
-        if is_prod:
-            raise ValueError("SQLite target DSN is disabled in staging/production")
+        allow_sqlite_sink = os.getenv("ALLOW_SQLITE_SINK", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        if is_prod or not allow_sqlite_sink:
+            raise ValueError(
+                "SQLite target DSN is disabled unless ALLOW_SQLITE_SINK=true in non-production"
+            )
+        db_path = unquote(parsed.path or "")
+        if ".." in db_path.split("/") or not db_path.endswith((".db", ".sqlite", ".sqlite3")):
+            raise ValueError("SQLite target DSN must reference a safe .db/.sqlite file path")
         return cleaned
 
     if not scheme.startswith("postgres"):
@@ -194,3 +204,12 @@ def mask_dsn(raw_dsn: str | None) -> str | None:
     user_part = f"{parsed.username}:***@" if parsed.username else ""
     query_part = f"?{parsed.query}" if parsed.query else ""
     return f"{parsed.scheme}://{user_part}{host_part}{parsed.path}{query_part}"
+
+
+def mask_signing_secret(secret: str | None) -> str:
+    """Mask webhook HMAC signing secrets for standard read/config responses."""
+    if not secret:
+        return ""
+    if len(secret) <= 10:
+        return "••••••••"
+    return f"{secret[:6]}••••••••{secret[-4:]}"

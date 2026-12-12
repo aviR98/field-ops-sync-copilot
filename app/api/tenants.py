@@ -43,6 +43,7 @@ from app.services.schema_templates import (
     get_active_schema_definition,
 )
 from app.services.usage import get_or_default_tenant_usage
+from app.url_guard import mask_dsn
 
 router = APIRouter(prefix="/tenant", tags=["tenant"])
 MAX_ACTIVE_API_KEYS_PER_TENANT = 25
@@ -61,7 +62,7 @@ def get_or_default_tenant_config(db: Session, tenant_id: str) -> TenantConfig:
         llm_provider="heuristic",
         erp_webhook_url=None,
         sink_type="webhook",
-        webhook_signing_secret=f"whsec_{secrets.token_hex(24)}",
+        webhook_signing_secret="",
         target_postgres_dsn=None,
         target_table_name="synced_work_orders",
         slack_alert_webhook_url=None,
@@ -88,8 +89,15 @@ def update_tenant_config(
     """Upsert per-tenant extraction thresholds, LLM provider, and ERP webhook settings."""
     row = db.get(TenantConfig, context.tenant_id)
     incoming_dsn = payload.target_postgres_dsn
+    revealed_secret: str | None = None
     if row is None:
-        resolved_dsn = None if (incoming_dsn and "***" in incoming_dsn) else incoming_dsn
+        if incoming_dsn and "***" in incoming_dsn:
+            raise HTTPException(
+                status_code=422,
+                detail="Target Postgres DSN contains masked '***'; provide full DSN credentials.",
+            )
+        minted_secret = f"whsec_{secrets.token_hex(24)}"
+        revealed_secret = minted_secret
         row = TenantConfig(
             tenant_id=context.tenant_id,
             display_name=payload.display_name or context.tenant_id,
@@ -98,8 +106,8 @@ def update_tenant_config(
             llm_provider=payload.llm_provider,
             erp_webhook_url=payload.erp_webhook_url,
             sink_type=payload.sink_type,
-            webhook_signing_secret=f"whsec_{secrets.token_hex(24)}",
-            target_postgres_dsn=resolved_dsn,
+            webhook_signing_secret=minted_secret,
+            target_postgres_dsn=incoming_dsn,
             target_table_name=payload.target_table_name,
             slack_alert_webhook_url=payload.slack_alert_webhook_url,
             monthly_event_quota=payload.monthly_event_quota,
@@ -114,7 +122,18 @@ def update_tenant_config(
         row.llm_provider = payload.llm_provider
         row.erp_webhook_url = payload.erp_webhook_url
         row.sink_type = payload.sink_type
-        if incoming_dsn is None or "***" not in incoming_dsn:
+        if incoming_dsn is None:
+            row.target_postgres_dsn = None
+        elif "***" in incoming_dsn:
+            if not row.target_postgres_dsn or incoming_dsn != mask_dsn(row.target_postgres_dsn):
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "Target Postgres DSN contains masked '***'; "
+                        "re-enter the full DSN with credentials to modify it."
+                    ),
+                )
+        else:
             row.target_postgres_dsn = incoming_dsn
         row.target_table_name = payload.target_table_name
         row.slack_alert_webhook_url = payload.slack_alert_webhook_url
@@ -137,7 +156,7 @@ def update_tenant_config(
     )
     db.commit()
     db.refresh(row)
-    return serialize_tenant_config(row)
+    return serialize_tenant_config(row, revealed_signing_secret=revealed_secret)
 
 
 @router.get("/api-keys", response_model=list[TenantApiKeyRecord])
@@ -383,7 +402,7 @@ def rotate_webhook_signing_secret(
     )
     db.commit()
     db.refresh(row)
-    return serialize_tenant_config(row)
+    return serialize_tenant_config(row, revealed_signing_secret=row.webhook_signing_secret)
 
 
 @router.post("/test-alert", response_model=TestAlertResponse)

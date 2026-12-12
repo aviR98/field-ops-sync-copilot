@@ -224,24 +224,30 @@ def parse_args() -> argparse.Namespace:
         "--report",
         type=Path,
         default=PROJECT_ROOT / "evals" / "latest_eval_report.json",
-        help="Path to write JSON evaluation report.",
+        help="Path to write JSON evaluation report when --write-report is passed.",
+    )
+    parser.add_argument(
+        "--write-report",
+        action="store_true",
+        help="Write JSON and Markdown reports to --report (off by default to keep git clean).",
     )
     return parser.parse_args()
 
 
 def main() -> None:
-    """Run evals, persist JSON + Markdown reports, and enforce CI quality gates."""
+    """Run evals, optionally persist JSON + Markdown reports, and enforce CI quality gates."""
     args = parse_args()
     report = run_evaluation(args.dataset)
     markdown_summary = format_markdown_report(report)
 
-    payload = asdict(report)
-    payload["markdown_summary"] = markdown_summary
-    args.report.parent.mkdir(parents=True, exist_ok=True)
-    args.report.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    if args.write_report:
+        payload = asdict(report)
+        payload["markdown_summary"] = markdown_summary
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
-    md_path = args.report.with_suffix(".md")
-    md_path.write_text(markdown_summary, encoding="utf-8")
+        md_path = args.report.with_suffix(".md")
+        md_path.write_text(markdown_summary, encoding="utf-8")
 
     print(markdown_summary)
     if not report.gates_passed:

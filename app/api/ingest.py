@@ -35,7 +35,11 @@ from app.security import (
 )
 from app.services.hybrid_search import compute_event_embedding
 from app.services.pii_redactor import redact_json_values, redact_pii
-from app.services.usage import record_tenant_usage
+from app.services.usage import (
+    QuotaExceededError,
+    enforce_tenant_event_quota,
+    record_tenant_usage,
+)
 
 router = APIRouter(tags=["ingestion"])
 MAX_BATCH_BYTES = 1_048_576
@@ -118,6 +122,8 @@ def persist_audit_event(
     tenant_id: str,
     *,
     auto_commit: bool = True,
+    enforce_quota: bool = False,
+    pending_quota_used: int = 0,
 ) -> tuple[Literal["ingested", "duplicate_ignored"], ProcessedEvent]:
     """Insert a new ProcessedEvent or return existing row on matching payload_hash."""
     new_hash = compute_payload_hash(event)
@@ -131,6 +137,9 @@ def persist_audit_event(
         if existing.payload_hash is not None and existing.payload_hash != new_hash:
             raise IdempotencyConflictError(event.idempotency_key)
         return "duplicate_ignored", existing
+
+    if enforce_quota:
+        enforce_tenant_event_quota(db, tenant_id, additional_events=1 + pending_quota_used)
 
     record = ProcessedEvent(
         tenant_id=tenant_id,
@@ -188,6 +197,10 @@ async def ingest_audit_event(
     try:
         event = AuditEvent.model_validate(raw_body)
     except ValidationError as exc:
+        try:
+            enforce_tenant_event_quota(db, context.tenant_id, additional_events=1)
+        except QuotaExceededError as quota_exc:
+            raise HTTPException(status_code=429, detail=str(quota_exc)) from quota_exc
         error_reason = format_validation_error(exc)
         quarantined = QuarantinedEvent(
             tenant_id=context.tenant_id,
@@ -219,7 +232,15 @@ async def ingest_audit_event(
         )
         return JSONResponse(status_code=202, content=body.model_dump())
 
-    status, row = persist_audit_event(db, event, tenant_id=context.tenant_id)
+    try:
+        status, row = persist_audit_event(
+            db,
+            event,
+            tenant_id=context.tenant_id,
+            enforce_quota=True,
+        )
+    except QuotaExceededError as quota_exc:
+        raise HTTPException(status_code=429, detail=str(quota_exc)) from quota_exc
     if status == "ingested":
         record_tenant_usage(db, context.tenant_id, events_ingested=1)
         db.commit()
@@ -443,35 +464,57 @@ async def ingest_batch_events(
     conflicts = 0
     quarantined = 0
 
-    for item in items:
-        total += 1
-        try:
-            event = AuditEvent.model_validate(item)
-        except ValidationError as exc:
-            error_reason = format_validation_error(exc)
-            q_row = QuarantinedEvent(
-                tenant_id=context.tenant_id,
-                raw_payload=bound_quarantine_payload(item),
-                error_reason=error_reason,
-                source_hint=extract_source_hint(item),
-                status="quarantined",
-                created_at=utc_now(),
+    try:
+        for item in items:
+            total += 1
+            try:
+                event = AuditEvent.model_validate(item)
+            except ValidationError as exc:
+                enforce_tenant_event_quota(
+                    db,
+                    context.tenant_id,
+                    additional_events=1 + ingested + quarantined,
+                )
+                error_reason = format_validation_error(exc)
+                q_row = QuarantinedEvent(
+                    tenant_id=context.tenant_id,
+                    raw_payload=bound_quarantine_payload(item),
+                    error_reason=error_reason,
+                    source_hint=extract_source_hint(item),
+                    status="quarantined",
+                    created_at=utc_now(),
+                )
+                db.add(q_row)
+                db.commit()
+                quarantined += 1
+                continue
+
+            try:
+                ingest_status, _row = persist_audit_event(
+                    db,
+                    event,
+                    tenant_id=context.tenant_id,
+                    enforce_quota=True,
+                    pending_quota_used=ingested + quarantined,
+                )
+            except (IdempotencyConflictError, HTTPException):
+                conflicts += 1
+                continue
+
+            if ingest_status == "ingested":
+                ingested += 1
+            else:
+                duplicate_ignored += 1
+    except QuotaExceededError as quota_exc:
+        if ingested > 0 or quarantined > 0:
+            record_tenant_usage(
+                db,
+                context.tenant_id,
+                events_ingested=ingested,
+                events_quarantined=quarantined,
             )
-            db.add(q_row)
             db.commit()
-            quarantined += 1
-            continue
-
-        try:
-            ingest_status, _row = persist_audit_event(db, event, tenant_id=context.tenant_id)
-        except (IdempotencyConflictError, HTTPException):
-            conflicts += 1
-            continue
-
-        if ingest_status == "ingested":
-            ingested += 1
-        else:
-            duplicate_ignored += 1
+        raise HTTPException(status_code=429, detail=str(quota_exc)) from quota_exc
 
     if ingested > 0 or quarantined > 0:
         record_tenant_usage(

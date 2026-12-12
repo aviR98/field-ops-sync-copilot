@@ -6,12 +6,13 @@ import json
 import os
 import threading
 import time
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 import httpx
 from pydantic import BaseModel
-from sqlalchemy import Column, DateTime, Float, MetaData, String, Table, Text, select
+from sqlalchemy import Column, DateTime, Engine, Float, MetaData, String, Table, Text, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
@@ -29,6 +30,26 @@ from app.url_guard import (
 
 CircuitState = Literal["closed", "open", "half_open"]
 _CSV_FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "@", "\t", "\r")
+_MAX_SINK_ENGINES = 8
+_sink_engine_cache: OrderedDict[str, Engine] = OrderedDict()
+_sink_engine_lock = threading.Lock()
+
+
+def _get_pooled_sink_engine(dsn: str) -> tuple[Engine, bool]:
+    """Return a cached Engine for Postgres sinks or an ephemeral one for SQLite sinks."""
+    if dsn.startswith("sqlite"):
+        return create_sqlalchemy_engine(dsn), True
+    with _sink_engine_lock:
+        cached = _sink_engine_cache.get(dsn)
+        if cached is not None:
+            _sink_engine_cache.move_to_end(dsn)
+            return cached, False
+        engine = create_sqlalchemy_engine(dsn)
+        _sink_engine_cache[dsn] = engine
+        if len(_sink_engine_cache) > _MAX_SINK_ENGINES:
+            _, evicted = _sink_engine_cache.popitem(last=False)
+            evicted.dispose()
+        return engine, False
 
 
 def _neutralize_formula_str(value: Any) -> Any:
@@ -219,7 +240,7 @@ def _deliver_postgres_upsert(job: ErpSyncJob, tenant_cfg: TenantConfig | None) -
         else str(sku_codes_val or "")
     )
     synced_ts = utc_now()
-    target_engine = create_sqlalchemy_engine(safe_dsn)
+    target_engine, dispose_after = _get_pooled_sink_engine(safe_dsn)
     try:
         meta = MetaData()
         sink_table = Table(
@@ -281,7 +302,8 @@ def _deliver_postgres_upsert(job: ErpSyncJob, tenant_cfg: TenantConfig | None) -
             )
             conn.execute(stmt)
     finally:
-        target_engine.dispose()
+        if dispose_after:
+            target_engine.dispose()
 
     return f"PG-{table_name}-{job.idempotency_key}"
 
@@ -313,10 +335,12 @@ def _deliver_to_erp(
             "Content-Type": "application/json",
             "Idempotency-Key": job.idempotency_key,
         }
-        signing_secret = (
-            os.getenv("ERP_WEBHOOK_SIGNING_SECRET", "").strip()
-            or (tenant_cfg.webhook_signing_secret if tenant_cfg is not None else "").strip()
-        )
+        tenant_secret = (
+            tenant_cfg.webhook_signing_secret if tenant_cfg is not None else ""
+        ).strip()
+        if tenant_secret.startswith("whsec_alembic_"):
+            tenant_secret = ""
+        signing_secret = tenant_secret or os.getenv("ERP_WEBHOOK_SIGNING_SECRET", "").strip()
         if signing_secret:
             sig = hmac.new(signing_secret.encode("utf-8"), body_bytes, hashlib.sha256).hexdigest()
             headers["X-FieldOps-Signature"] = f"sha256={sig}"
@@ -350,9 +374,16 @@ def dispatch_pending_erp_syncs(
     tenant_id: str,
     limit: int = 50,
     ignore_backoff: bool = False,
+    time_budget_seconds: float | None = None,
 ) -> ErpDispatchSummary:
     """Flush pending and due retryable outbox jobs for a tenant via the circuit breaker."""
     now = utc_now()
+    budget = (
+        time_budget_seconds
+        if time_budget_seconds is not None
+        else float(os.getenv("ERP_DISPATCH_TIME_BUDGET_SECS", "15.0"))
+    )
+    started_monotonic = time.monotonic()
     jobs = db.scalars(
         select(ErpSyncJob)
         .where(
@@ -377,6 +408,8 @@ def dispatch_pending_erp_syncs(
         breaker.consecutive_failures, breaker.opened_at = shared_state
 
     for job in jobs:
+        if (time.monotonic() - started_monotonic) >= budget:
+            break
         if (
             not ignore_backoff
             and job.next_retry_at is not None

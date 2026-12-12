@@ -6,6 +6,7 @@ import { Button } from "./components/ui/Button.tsx";
 
 interface LoginGateProps {
   onAuthenticated: (session: DemoSession) => void;
+  sessionNotice?: string | null;
 }
 
 interface DemoPreset {
@@ -56,7 +57,7 @@ const DEMO_PRESETS: readonly DemoPreset[] = [
   },
 ];
 
-export default function LoginGate({ onAuthenticated }: LoginGateProps) {
+export default function LoginGate({ onAuthenticated, sessionNotice }: LoginGateProps) {
   const [email, setEmail] = useState("ops.blr@fieldops.demo");
   const [tenantId, setTenantId] = useState("default_tenant");
   const [role, setRole] = useState<OperatorRole>("ops_manager");
@@ -124,6 +125,15 @@ export default function LoginGate({ onAuthenticated }: LoginGateProps) {
           </div>
           <Badge tone="emerald">v1 Control Plane</Badge>
         </div>
+
+        {sessionNotice && (
+          <div
+            role="status"
+            className="mt-4 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-800"
+          >
+            {sessionNotice}
+          </div>
+        )}
 
         <section aria-label="Quick Demo Presets" className="mt-5">
           <div className="mb-2.5 text-[11px] font-medium uppercase tracking-wider text-zinc-500">

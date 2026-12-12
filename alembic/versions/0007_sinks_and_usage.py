@@ -5,6 +5,7 @@ Revises: 0006_commercial_schemas
 Create Date: 2026-12-12 18:50:00.000000
 """
 
+import secrets
 from collections.abc import Sequence
 
 import sqlalchemy as sa
@@ -27,8 +28,7 @@ def upgrade() -> None:
         sa.Column(
             "webhook_signing_secret",
             sa.String(length=128),
-            nullable=False,
-            server_default="whsec_alembic_default",
+            nullable=True,
         ),
         sa.Column("target_postgres_dsn", sa.String(length=512), nullable=True),
         sa.Column(
@@ -53,6 +53,34 @@ def upgrade() -> None:
         with op.batch_alter_table("tenant_configs") as batch_op:
             for col in new_cols:
                 batch_op.add_column(col)
+
+    # Backfill unique per-tenant secrets instead of using a predictable static default.
+    existing_tenants = bind.execute(
+        sa.text("SELECT tenant_id FROM tenant_configs WHERE webhook_signing_secret IS NULL")
+    ).fetchall()
+    for (tenant_id_val,) in existing_tenants:
+        bind.execute(
+            sa.text(
+                "UPDATE tenant_configs SET webhook_signing_secret = :secret "
+                "WHERE tenant_id = :tenant_id"
+            ),
+            {"secret": f"whsec_{secrets.token_hex(24)}", "tenant_id": tenant_id_val},
+        )
+
+    if is_postgres:
+        op.alter_column(
+            "tenant_configs",
+            "webhook_signing_secret",
+            existing_type=sa.String(length=128),
+            nullable=False,
+        )
+    else:
+        with op.batch_alter_table("tenant_configs") as batch_op:
+            batch_op.alter_column(
+                "webhook_signing_secret",
+                existing_type=sa.String(length=128),
+                nullable=False,
+            )
 
     op.create_table(
         "tenant_usage",

@@ -63,7 +63,7 @@ flowchart LR
 | Layer | Technologies & Standards |
 | --- | --- |
 | **Backend & Security** | Python 3.12+, FastAPI (`0.168.0`), Uvicorn (`0.56.0`), Pydantic v2 (`2.14.4`), `PyJWT` (`2.15.1`, HS256 + OIDC/JWKS + `jti` revocation), PBKDF2-HMAC-SHA256 user auth, SSRF URL guard + HMAC webhooks, ASGI body-size & security-header middleware, JSON logging (`JsonFormatter`) |
-| **Data, RLS & Distributed State** | PostgreSQL 16 + `pgvector` (HNSW, GIN, Row-Level Security `tenant_isolation`), SQLite (local mode), SQLAlchemy 2.0 (`2.0.36`), Alembic (`1.14.0`, 5 migrations), `psycopg[binary]` (`3.2.3`), Redis RESP2 / PostgreSQL shared rate-limit & circuit-breaker backend |
+| **Data, RLS & Distributed State** | PostgreSQL 16 + `pgvector` (HNSW, GIN, Row-Level Security `tenant_isolation`), SQLite (local mode), SQLAlchemy 2.0 (`2.0.36`), Alembic (`1.14.0`, 7 migrations), `psycopg[binary]` (`3.2.3`), Redis RESP2 / PostgreSQL shared rate-limit & circuit-breaker backend |
 | **AI, Retrieval & Evals** | Pre-LLM PII/Secret Redactor (`PHONE`, `EMAIL`, `GOV_ID`, `CARD` Luhn, `IP`, `SECRET`, `PERSON`), OpenAI/Ollama/Heuristic Structured Extractor + Prompt-Injection & Verbatim Span Verifier, Hybrid `pgvector`/BM25 RRF Search, 50-Case Golden Eval Harness |
 | **Frontend Ops Console** | React `19.0.0`, TypeScript `5.7.2`, Vite `8.4.2`, Vitest `5.1.2` + React Testing Library (`frontend/`), `sessionStorage` + `/auth/logout` revocation, hardened Nginx (`listen 8080`, CSP, non-root `USER nginx`) |
 | **Quality, CI & DevSecOps** | `pytest` (`9.2.0`), `ruff` (`0.8.4` with `E,F,I,W,S` Bandit rules), `bandit`, `pip-audit`, `npm audit`, Trivy (`v0.36.0` pinned by SHA), Caddy `2.8-alpine` TLS proxy, `Dockerfile` (non-root + `requirements-prod.txt`), GitHub Actions CI + [`AGENTS.md`](AGENTS.md) |
@@ -205,6 +205,28 @@ make seed      # generates 10,000 dirty enterprise records -> data/enterprise_ev
 | `POST` | `/erp-sync/dispatch` | `ops_manager` \| `admin` | Flushes ERP outbox through tenant-isolated `CircuitBreaker` + HMAC webhook signing |
 | `GET` | `/erp-sync/circuit` | `ops_manager` \| `admin` | Returns tenant-scoped ERP circuit breaker state (`closed` \| `open` \| `half_open`) |
 | `GET` | `/audit-logs` | `ops_manager` \| `admin` | Paginated immutable `audit_logs` (`action`, `limit`, `offset`) |
+
+---
+
+## Engineering & Repository Standards Followed
+
+All contributions in this repository adhere to the rules in [`AGENTS.md`](AGENTS.md), [`.github/copilot-instructions.md`](.github/copilot-instructions.md), and automated verification gates:
+
+1. **Strict Typing & Boundary Validation:**
+   - **Python 3.12+** with full static type annotations across all routers, services, schemas, and tests (`from collections.abc`, `Literal`, typed SQLAlchemy 2.0 ORM mappings).
+   - **Pydantic v2 Boundary Enforcement:** Strict schema validation (`422` / `413`), JSON nesting depth (`<= 6`) and node (`<= 200`) limits, and SQL identifier allowlisting at every API, outbox, and storage boundary.
+   - **TypeScript Strictness:** Zero-error `tsc --noEmit` checking and typed API clients in [`frontend/src/api.ts`](frontend/src/api.ts).
+2. **Idempotency, Consistency & Quota Protection:**
+   - All write/replay endpoints require `idempotency_key` deduplication paired with canonical SHA-256 `payload_hash` conflict checking (`200 duplicate_ignored` on identical retries, `409 Conflict` on mutated payloads).
+   - Malformed upstream payloads never fail silently; they enter bounded Dead-Letter Quarantine (`202 Accepted`) with `SAVEPOINT`-isolated atomic replay.
+   - Monthly tenant quotas (`monthly_event_quota`) are enforced server-side (`429 Too Many Requests` on excess new writes/quarantines) while preserving safe offline idempotent retries.
+3. **Enterprise Security, Privacy & Outbox Hardening:**
+   - **Fail-Closed Auth & Secret Handling:** Mandatory strong `JWT_SECRET` in `production`, OIDC/JWKS (`PyJWKClient`), PBKDF2 password auth, `jti` token revocation (`/auth/logout`), SHA-256 hashed `X-API-Key` tokens, masked `webhook_signing_secret` / DSNs on config reads (`reveal-once` on creation/rotation), and unique per-row random secret backfills in Alembic migrations.
+   - **SSRF & Injection Controls:** Outbound webhook and Postgres sink validation blocks private/loopback/metadata IPs, gates SQLite sinks strictly behind non-production `ALLOW_SQLITE_SINK=true`, signs webhooks with per-tenant `HMAC-SHA256` precedence, neutralizes CSV/formula prefixes, and pools non-SQLite sink engines with bounded wall-clock dispatch budgets.
+   - **Pre-LLM Scrubbing & Grounded Schema Extraction:** Deterministic PII/secret redaction runs prior to any LLM call, untrusted inputs and custom schemas are isolated inside `<field_notes>` / `<schema_definition>` tags, and both verbatim `evidence_spans` and active JSON Schema `vertical_attributes` are verified at runtime before auto-approval.
+4. **Observability, Testing & Verification Discipline:**
+   - Single-line structured JSON logging via `app/logging_config.py` (never bare `print()` in application services) plus an immutable `audit_logs` trail for governance mutations.
+   - Definition of Done enforced via `make check` (`ruff check .` with `E,F,I,W,S` security rules + `pytest -v`), reversible Alembic lifecycle tests (`<= 32`-char revision IDs), `evals/run_evals.py` (`--write-report` opt-in to keep working trees clean), `vitest`, `npm audit`, and GitHub Actions Security Audit CI (`bandit`, `pip-audit`, Trivy) using Superpowers `verification-before-completion` and `requesting-code-review` workflows.
 
 ---
 

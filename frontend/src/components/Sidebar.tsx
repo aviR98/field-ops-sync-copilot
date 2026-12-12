@@ -92,25 +92,30 @@ export function Sidebar({
         collapsed ? "lg:w-16" : "lg:w-64"
       )}
     >
-      <div className="flex h-14 items-center justify-between gap-2 border-b border-zinc-200/80 px-3.5">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-zinc-900 text-white">
-            <Layers className="h-4 w-4" strokeWidth={1.75} />
-          </div>
-          {!collapsed && (
+      <div
+        className={cn(
+          "flex h-14 items-center border-b border-zinc-200/80",
+          collapsed ? "justify-center px-2" : "justify-between gap-2 px-3.5"
+        )}
+      >
+        {!collapsed && (
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-zinc-900 text-white">
+              <Layers className="h-4 w-4" strokeWidth={1.75} />
+            </div>
             <div className="min-w-0">
               <p className="truncate text-[13px] font-semibold leading-tight text-zinc-900">
                 Field Ops Copilot
               </p>
               <p className="truncate text-[11px] text-zinc-500">ERP Sync Control Plane</p>
             </div>
-          )}
-        </div>
+          </div>
+        )}
         <button
           type="button"
           onClick={onToggleCollapse}
           aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
-          className="hidden h-7 w-7 items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-100 hover:text-zinc-800 lg:inline-flex cursor-pointer"
+          className="hidden h-7 w-7 items-center justify-center rounded-md text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 lg:inline-flex cursor-pointer"
         >
           {collapsed ? (
             <PanelLeftOpen className="h-4 w-4" strokeWidth={1.5} />

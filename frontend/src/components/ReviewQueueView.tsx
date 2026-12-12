@@ -9,10 +9,18 @@ import { CopyButton } from "./ui/CopyButton.tsx";
 interface ReviewQueueViewProps {
   tenantId: string;
   items: ExtractedInsightRecord[];
+  confidenceCutoff?: number;
+  financialThresholdInr?: number;
   onDecision: (insightId: number, decision: "approved" | "rejected") => void;
 }
 
-export function ReviewQueueView({ tenantId, items, onDecision }: ReviewQueueViewProps) {
+export function ReviewQueueView({
+  tenantId,
+  items,
+  confidenceCutoff = 0.85,
+  financialThresholdInr = 50000,
+  onDecision,
+}: ReviewQueueViewProps) {
   return (
     <section className="rounded-lg border border-zinc-200/80 bg-white">
       <div className="border-b border-zinc-200/80 px-4 py-3">
@@ -37,12 +45,13 @@ export function ReviewQueueView({ tenantId, items, onDecision }: ReviewQueueView
           <div className="space-y-3">
             {items.map((insight) => {
               const impact = insight.structured_data.estimated_financial_impact_inr;
-              const lowConf = insight.confidence_score < 0.85;
-              const highImpact = typeof impact === "number" && impact > 50000;
+              const lowConf = insight.confidence_score < confidenceCutoff;
+              const highImpact =
+                typeof impact === "number" && impact > financialThresholdInr;
               const pauseReason = highImpact
-                ? "Impact > ₹50,000 threshold"
+                ? `Impact > ${formatInr(financialThresholdInr)} threshold`
                 : lowConf
-                  ? "Confidence < 85% cutoff"
+                  ? `Confidence < ${Math.round(confidenceCutoff * 100)}% cutoff`
                   : "Policy Review Required";
 
               return (

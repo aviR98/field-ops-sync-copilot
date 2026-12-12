@@ -198,7 +198,12 @@ def submit_review_decision(
     insight.reviewed_at = utc_now()
 
     if payload.decision == "approved":
-        event = db.get(ProcessedEvent, insight.event_id)
+        event = db.scalar(
+            select(ProcessedEvent).where(
+                ProcessedEvent.id == insight.event_id,
+                ProcessedEvent.tenant_id == context.tenant_id,
+            )
+        )
         if event is not None:
             enqueue_erp_sync(db, event=event, insight=insight)
 

@@ -22,6 +22,7 @@ from app.models import (
 from app.services.hybrid_search import HybridSearchHit
 from app.url_guard import (
     mask_dsn,
+    mask_signing_secret,
     validate_safe_postgres_dsn,
     validate_safe_webhook_url,
     validate_sql_identifier,
@@ -354,6 +355,7 @@ class TenantConfigRecord(BaseModel):
     erp_webhook_url: str | None = None
     sink_type: Literal["webhook", "postgres_upsert", "mock"] = "webhook"
     webhook_signing_secret: str = ""
+    revealed_webhook_signing_secret: str | None = None
     target_postgres_dsn: str | None = None
     has_target_postgres_dsn: bool = False
     target_table_name: str = "synced_work_orders"
@@ -522,7 +524,11 @@ def serialize_erp_job(row: ErpSyncJob) -> ErpSyncJobRecord:
     )
 
 
-def serialize_tenant_config(row: TenantConfig) -> TenantConfigRecord:
+def serialize_tenant_config(
+    row: TenantConfig,
+    *,
+    revealed_signing_secret: str | None = None,
+) -> TenantConfigRecord:
     """Convert a TenantConfig ORM row to its Pydantic response schema."""
     provider: Literal["heuristic", "openai", "ollama"] = (
         row.llm_provider if row.llm_provider in ("heuristic", "openai", "ollama") else "heuristic"  # type: ignore[assignment]
@@ -538,7 +544,8 @@ def serialize_tenant_config(row: TenantConfig) -> TenantConfigRecord:
         llm_provider=provider,
         erp_webhook_url=row.erp_webhook_url,
         sink_type=sink,
-        webhook_signing_secret=row.webhook_signing_secret,
+        webhook_signing_secret=mask_signing_secret(row.webhook_signing_secret),
+        revealed_webhook_signing_secret=revealed_signing_secret,
         target_postgres_dsn=mask_dsn(row.target_postgres_dsn),
         has_target_postgres_dsn=bool(row.target_postgres_dsn),
         target_table_name=row.target_table_name,

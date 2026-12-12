@@ -14,6 +14,7 @@ from app.services.schema_templates import (
     DEFAULT_TEMPLATE_KEY,
     build_schema_prompt_instruction,
     extract_vertical_attributes,
+    validate_vertical_attributes,
 )
 
 IncidentCategory = Literal[
@@ -450,18 +451,24 @@ def verify_grounding(
     redacted_text: str,
     confidence_threshold: float = AUTO_APPROVE_CONFIDENCE_THRESHOLD,
     financial_threshold_inr: float = HIGH_VALUE_THRESHOLD_INR,
+    schema_definition: Any | None = None,
 ) -> ExtractedWorkOrder:
-    """Verify every evidence_span appears verbatim in redacted_text; downgrade if ungrounded."""
+    """Verify every evidence_span appears verbatim in redacted_text and schema rules hold."""
     spans = work_order.evidence_spans
     has_ungrounded = (not spans and bool(redacted_text.strip())) or any(
         not span or span not in redacted_text for span in spans
     )
     has_injection_cue = bool(_INJECTION_CUE_PATTERN.search(redacted_text))
+    schema_errors = validate_vertical_attributes(
+        schema_definition,
+        work_order.vertical_attributes,
+    )
+    has_schema_mismatch = bool(schema_errors)
 
     confidence = work_order.confidence_score
     impact = work_order.estimated_financial_impact_inr
 
-    if has_ungrounded or has_injection_cue:
+    if has_ungrounded or has_injection_cue or has_schema_mismatch:
         confidence = min(confidence, 0.65)
 
     clean_skus = [
@@ -476,6 +483,7 @@ def verify_grounding(
     requires_review = (
         has_ungrounded
         or has_injection_cue
+        or has_schema_mismatch
         or confidence < confidence_threshold
         or (impact is not None and impact > financial_threshold_inr)
     )
@@ -548,4 +556,5 @@ def extract_work_order(
         redacted_text,
         confidence_threshold=confidence_threshold,
         financial_threshold_inr=financial_threshold_inr,
+        schema_definition=schema_definition,
     )
