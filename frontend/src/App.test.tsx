@@ -7,6 +7,28 @@ describe("Ops Control Plane E2E Flows", () => {
   const fetchMock = vi.fn();
 
   beforeEach(() => {
+    const sampleInsight = {
+      id: 3,
+      event_id: 10,
+      tenant_id: "default_tenant",
+      redacted_notes: "URGENT shortage SKU-90210 worth ₹75,000; [REDACTED_PHONE]",
+      pii_redacted_count: 1,
+      structured_data: {
+        incident_category: "inventory_shrinkage",
+        urgency: "high",
+        sku_codes: ["SKU-90210"],
+        estimated_financial_impact_inr: 75000,
+        recommended_action: "Freeze SKU bin.",
+        evidence_spans: ["shortage SKU-90210"],
+        confidence_score: 0.9,
+        requires_human_review: true,
+      },
+      confidence_score: 0.9,
+      review_status: "needs_review",
+      created_at: "2026-12-12T10:00:00+00:00",
+      reviewed_at: null,
+    };
+
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       const method = init?.method ?? "GET";
@@ -53,6 +75,9 @@ describe("Ops Control Plane E2E Flows", () => {
             { status: 200 }
           )
         );
+      }
+      if (url.includes("/events/10/extract") && method === "POST") {
+        return Promise.resolve(new Response(JSON.stringify(sampleInsight), { status: 200 }));
       }
       if (url.includes("/search?")) {
         return Promise.resolve(
@@ -104,37 +129,14 @@ describe("Ops Control Plane E2E Flows", () => {
           new Response(JSON.stringify({ status: "replayed", quarantine_id: 7 }), { status: 200 })
         );
       }
+      if (url.includes("status=all")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0 }), { status: 200 })
+        );
+      }
       if (url.includes("/review-queue?")) {
         return Promise.resolve(
-          new Response(
-            JSON.stringify({
-              items: [
-                {
-                  id: 3,
-                  event_id: 10,
-                  tenant_id: "default_tenant",
-                  redacted_notes: "URGENT shortage SKU-90210 worth ₹75,000; [REDACTED_PHONE]",
-                  pii_redacted_count: 1,
-                  structured_data: {
-                    incident_category: "inventory_shrinkage",
-                    urgency: "high",
-                    sku_codes: ["SKU-90210"],
-                    estimated_financial_impact_inr: 75000,
-                    recommended_action: "Freeze SKU bin.",
-                    evidence_spans: ["shortage SKU-90210"],
-                    confidence_score: 0.9,
-                    requires_human_review: true,
-                  },
-                  confidence_score: 0.9,
-                  review_status: "needs_review",
-                  created_at: "2026-12-12T10:00:00+00:00",
-                  reviewed_at: null,
-                },
-              ],
-              total: 1,
-            }),
-            { status: 200 }
-          )
+          new Response(JSON.stringify({ items: [sampleInsight], total: 1 }), { status: 200 })
         );
       }
       if (url.endsWith("/review-queue/3/decision") && method === "POST") {
@@ -195,18 +197,21 @@ describe("Ops Control Plane E2E Flows", () => {
     fetchMock.mockReset();
   });
 
-  it("navigates telemetry search, quarantine replay, HITL approval, and ERP dispatch", async () => {
+  it("extracts insight, searches, replays quarantine, approves HITL, and dispatches ERP", async () => {
     const user = userEvent.setup();
     render(<App />);
 
-    // 1. Live telemetry & hybrid search
+    // 1. Live telemetry: Extract Insight opens inspector + Hybrid Search
     await waitFor(() => expect(screen.getByText("BLR-WH-01")).toBeInTheDocument());
+    await user.click(screen.getByRole("button", { name: "Extract Insight" }));
+    await waitFor(() => expect(screen.getByText(/Freeze SKU bin\./i)).toBeInTheDocument());
+
     const searchInput = screen.getByPlaceholderText(/Search SKU-90210/i);
     await user.type(searchInput, "SKU-90210");
     await user.click(screen.getByRole("button", { name: "Search" }));
     await waitFor(() => expect(screen.getByText("0.0328")).toBeInTheDocument());
 
-    // 2. Dead-letter quarantine inline JSON edit + replay
+    // 2. Dead-letter quarantine inline helper + replay
     await user.click(screen.getByRole("button", { name: /Dead-Letter Quarantine/i }));
     const editor = screen.getByLabelText("Quarantine JSON 7");
     fireEvent.change(editor, {
@@ -225,7 +230,8 @@ describe("Ops Control Plane E2E Flows", () => {
 
     // 3. HITL Review Queue evidence highlight + approve
     await user.click(screen.getByRole("button", { name: /HITL Review Queue/i }));
-    expect(screen.getByText("shortage SKU-90210").tagName).toBe("MARK");
+    const marks = screen.getAllByText("shortage SKU-90210").filter((el) => el.tagName === "MARK");
+    expect(marks.length).toBeGreaterThanOrEqual(1);
     await user.click(screen.getByRole("button", { name: "Approve" }));
     await waitFor(() => expect(screen.getByText(/Insight #3 marked approved/i)).toBeInTheDocument());
 

@@ -1,4 +1,4 @@
-import { FormEvent, ReactNode, useCallback, useEffect, useState } from "react";
+import { FormEvent, ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import {
   ErpSyncJobRecord,
   ExtractedInsightRecord,
@@ -42,6 +42,19 @@ function renderHighlightedEvidence(text: string, spans: string[]): ReactNode {
   );
 }
 
+function statusBadgeClass(status: string): string {
+  if (status === "auto_approved" || status === "approved" || status === "synced") {
+    return "ok";
+  }
+  if (status === "needs_review" || status === "quarantined" || status === "pending") {
+    return "warn";
+  }
+  if (status === "rejected" || status === "failed" || status === "critical") {
+    return "crit";
+  }
+  return "info";
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("telemetry");
   const [tenantId, setTenantId] = useState("default_tenant");
@@ -50,6 +63,10 @@ export default function App() {
 
   const [metrics, setMetrics] = useState<TenantMetrics | null>(null);
   const [events, setEvents] = useState<ProcessedEventRecord[]>([]);
+  const [allInsights, setAllInsights] = useState<ExtractedInsightRecord[]>([]);
+  const [selectedInsight, setSelectedInsight] = useState<ExtractedInsightRecord | null>(null);
+  const [extractingEventId, setExtractingEventId] = useState<number | null>(null);
+
   const [searchQuery, setSearchQuery] = useState("");
   const [searchHits, setSearchHits] = useState<HybridSearchHit[] | null>(null);
 
@@ -60,21 +77,31 @@ export default function App() {
   const [erpJobs, setErpJobs] = useState<ErpSyncJobRecord[]>([]);
   const [banner, setBanner] = useState<{ kind: "info" | "error"; text: string } | null>(null);
 
+  const insightByEventId = useMemo(() => {
+    const map = new Map<number, ExtractedInsightRecord>();
+    for (const item of allInsights) {
+      map.set(item.event_id, item);
+    }
+    return map;
+  }, [allInsights]);
+
   const refreshAll = useCallback(async () => {
     const ctx: OperatorHeaders = { tenantId, role, bearerToken };
     try {
       setBanner((prev) => (prev?.kind === "error" ? null : prev));
-      const [m, ev, q, rq, erp] = await Promise.all([
+      const [m, ev, q, rq, allIns, erp] = await Promise.all([
         fetchMetrics(ctx),
         fetchEvents(ctx),
         fetchQuarantine(ctx),
         fetchReviewQueue(ctx, "needs_review"),
+        fetchReviewQueue(ctx, "all"),
         fetchErpOutbox(ctx),
       ]);
       setMetrics(m);
       setEvents(ev.items);
       setQuarantineItems(q.items);
       setReviewItems(rq.items);
+      setAllInsights(allIns.items);
       setErpJobs(erp.items);
       setPatchDrafts((prev) => {
         const next = { ...prev };
@@ -117,12 +144,14 @@ export default function App() {
     }
   }
 
-  async function handleExtract(eventId: number) {
+  async function handleExtract(eventId: number, force: boolean = false) {
     try {
-      const insight = await extractEvent(ctx, eventId);
+      setExtractingEventId(eventId);
+      const insight = await extractEvent(ctx, eventId, force);
+      setSelectedInsight(insight);
       setBanner({
         kind: "info",
-        text: `Extracted event #${eventId} -> status=${insight.review_status} (confidence ${insight.confidence_score.toFixed(2)})`,
+        text: `Event #${eventId} insight -> ${insight.review_status} (${(insight.confidence_score * 100).toFixed(0)}% confidence, ${insight.pii_redacted_count} PII scrubbed).`,
       });
       await refreshAll();
     } catch (err) {
@@ -130,6 +159,8 @@ export default function App() {
         kind: "error",
         text: err instanceof Error ? err.message : "Extraction failed.",
       });
+    } finally {
+      setExtractingEventId(null);
     }
   }
 
@@ -166,7 +197,11 @@ export default function App() {
       if (!patched.site_code || typeof patched.site_code !== "string") {
         patched.site_code = "BLR-WH-01";
       }
-      if (typeof patched.payload !== "object" || patched.payload === null || Array.isArray(patched.payload)) {
+      if (
+        typeof patched.payload !== "object" ||
+        patched.payload === null ||
+        Array.isArray(patched.payload)
+      ) {
         patched.payload = { legacy_raw: patched.payload ?? null };
       }
       setPatchDrafts((prev) => ({ ...prev, [quarantineId]: JSON.stringify(patched, null, 2) }));
@@ -189,6 +224,9 @@ export default function App() {
         kind: "info",
         text: `Insight #${insightId} marked ${decision}.`,
       });
+      if (selectedInsight?.id === insightId) {
+        setSelectedInsight((prev) => (prev ? { ...prev, review_status: decision } : null));
+      }
       await refreshAll();
     } catch (err) {
       setBanner({
@@ -220,7 +258,7 @@ export default function App() {
       setBearerToken(res.access_token);
       setBanner({
         kind: "info",
-        text: `Signed JWT issued for tenant=${tenantId}, role=${role}.`,
+        text: `Signed JWT active for tenant=${tenantId}, role=${role}.`,
       });
     } catch (err) {
       setBanner({
@@ -261,9 +299,16 @@ export default function App() {
             </select>
           </label>
           <button className="secondary" type="button" onClick={() => void handleMintJwt()}>
-            Use JWT
+            {bearerToken ? "JWT Active" : "Use JWT"}
           </button>
-          <button className="secondary" type="button" onClick={() => void refreshAll()}>
+          <button
+            className="secondary"
+            type="button"
+            onClick={() => {
+              setBanner(null);
+              void refreshAll();
+            }}
+          >
             Refresh
           </button>
         </div>
@@ -300,28 +345,40 @@ export default function App() {
         </button>
       </nav>
 
-      {banner && <div className={`banner ${banner.kind}`}>{banner.text}</div>}
+      {banner && (
+        <div className={`toast ${banner.kind}`} role="status">
+          <span>{banner.text}</span>
+          <button
+            type="button"
+            className="toast-close"
+            aria-label="Dismiss notification"
+            onClick={() => setBanner(null)}
+          >
+            ×
+          </button>
+        </div>
+      )}
 
       {activeTab === "telemetry" && (
         <>
           <section className="metrics-grid">
-            <div className="card">
+            <div className="card metric-card">
               <div className="metric-label">Processed Events</div>
               <div className="metric-value">{metrics?.processed_events_total ?? 0}</div>
             </div>
-            <div className="card">
+            <div className="card metric-card warn">
               <div className="metric-label">Open Quarantine</div>
               <div className="metric-value">{metrics?.quarantined_open_total ?? 0}</div>
             </div>
-            <div className="card">
+            <div className="card metric-card warn">
               <div className="metric-label">Needs HITL Review</div>
               <div className="metric-value">{metrics?.insights_needs_review_total ?? 0}</div>
             </div>
-            <div className="card">
+            <div className="card metric-card purple">
               <div className="metric-label">PII Scrubbed</div>
               <div className="metric-value">{metrics?.total_pii_redacted ?? 0}</div>
             </div>
-            <div className="card">
+            <div className="card metric-card ok">
               <div className="metric-label">ERP Synced</div>
               <div className="metric-value">{metrics?.erp_synced_total ?? 0}</div>
             </div>
@@ -335,7 +392,9 @@ export default function App() {
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
               />
-              <button type="submit">Search</button>
+              <button type="submit" className="primary">
+                Search
+              </button>
               {searchHits !== null && (
                 <button
                   type="button"
@@ -350,70 +409,173 @@ export default function App() {
               )}
             </form>
             {searchHits !== null && (
-              <table>
-                <thead>
-                  <tr>
-                    <th>Event</th>
-                    <th>Site</th>
-                    <th>Scores (Lex / Sem / RRF)</th>
-                    <th>Redacted Snippet</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {searchHits.length === 0 ? (
+              <div className="table-wrap">
+                <table>
+                  <thead>
                     <tr>
-                      <td colSpan={4}>No matching events for this tenant.</td>
+                      <th>Event</th>
+                      <th>Site</th>
+                      <th>Scores (Lex / Sem / RRF)</th>
+                      <th>Redacted Snippet</th>
                     </tr>
-                  ) : (
-                    searchHits.map((hit) => (
-                      <tr key={hit.event_id}>
-                        <td>#{hit.event_id}</td>
-                        <td>{hit.site_code}</td>
-                        <td>
-                          {hit.lexical_score.toFixed(2)} / {hit.semantic_score.toFixed(2)} /{" "}
-                          <strong>{hit.rrf_score.toFixed(4)}</strong>
-                        </td>
-                        <td>{hit.redacted_snippet}</td>
+                  </thead>
+                  <tbody>
+                    {searchHits.length === 0 ? (
+                      <tr>
+                        <td colSpan={4}>No matching events for this tenant.</td>
                       </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
+                    ) : (
+                      searchHits.map((hit) => (
+                        <tr key={hit.event_id}>
+                          <td className="mono">#{hit.event_id}</td>
+                          <td className="mono">{hit.site_code}</td>
+                          <td className="mono">
+                            {hit.lexical_score.toFixed(2)} / {hit.semantic_score.toFixed(2)} /{" "}
+                            <strong>{hit.rrf_score.toFixed(4)}</strong>
+                          </td>
+                          <td>{hit.redacted_snippet}</td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
             )}
           </section>
 
+          {selectedInsight && (
+            <section className="insight-inspector" aria-label="Extracted Insight Inspector">
+              <div className="row-actions" style={{ justifyContent: "space-between", marginTop: 0 }}>
+                <div>
+                  <strong>
+                    Extracted Insight #{selectedInsight.id} (Event #{selectedInsight.event_id})
+                  </strong>{" "}
+                  <span className={`badge ${statusBadgeClass(selectedInsight.review_status)}`}>
+                    {selectedInsight.review_status}
+                  </span>{" "}
+                  <span className={`badge ${statusBadgeClass(selectedInsight.structured_data.urgency)}`}>
+                    {selectedInsight.structured_data.urgency}
+                  </span>
+                </div>
+                <div className="row-actions" style={{ marginTop: 0 }}>
+                  <button
+                    type="button"
+                    className="secondary"
+                    disabled={extractingEventId === selectedInsight.event_id}
+                    onClick={() => void handleExtract(selectedInsight.event_id, true)}
+                  >
+                    Re-run Extract
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => setSelectedInsight(null)}
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
+              <p style={{ margin: "10px 0" }}>
+                {renderHighlightedEvidence(
+                  selectedInsight.redacted_notes,
+                  selectedInsight.structured_data.evidence_spans ?? []
+                )}
+              </p>
+              <div className="inspector-grid">
+                <div>
+                  <strong>Category:</strong> {selectedInsight.structured_data.incident_category}
+                </div>
+                <div>
+                  <strong>Confidence:</strong> {(selectedInsight.confidence_score * 100).toFixed(0)}%
+                </div>
+                <div>
+                  <strong>SKUs:</strong>{" "}
+                  {selectedInsight.structured_data.sku_codes?.join(", ") || "None"}
+                </div>
+                <div>
+                  <strong>Est. Impact:</strong> ₹
+                  {selectedInsight.structured_data.estimated_financial_impact_inr ?? 0}
+                </div>
+                <div>
+                  <strong>PII Scrubbed:</strong> {selectedInsight.pii_redacted_count}
+                </div>
+              </div>
+              <div className="subtitle">
+                <strong>Recommended Action:</strong>{" "}
+                {selectedInsight.structured_data.recommended_action}
+              </div>
+            </section>
+          )}
+
           <section className="panel">
-            <h2>Recent Processed Events</h2>
-            <table>
-              <thead>
-                <tr>
-                  <th>ID</th>
-                  <th>Site</th>
-                  <th>Device</th>
-                  <th>Idempotency Key</th>
-                  <th>Action</th>
-                </tr>
-              </thead>
-              <tbody>
-                {events.map((ev) => (
-                  <tr key={ev.id}>
-                    <td>#{ev.id}</td>
-                    <td>{ev.site_code}</td>
-                    <td>{ev.device_id}</td>
-                    <td>{ev.idempotency_key}</td>
-                    <td>
-                      <button
-                        type="button"
-                        className="secondary"
-                        onClick={() => void handleExtract(ev.id)}
-                      >
-                        Extract Insight
-                      </button>
-                    </td>
+            <h2>Recent Processed Events ({events.length})</h2>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Site</th>
+                    <th>Notes</th>
+                    <th>Extraction Status</th>
+                    <th>Action</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {events.length === 0 ? (
+                    <tr>
+                      <td colSpan={5}>
+                        No processed events yet. Send events via POST /ingest or run make demo-seed.
+                      </td>
+                    </tr>
+                  ) : (
+                    events.map((ev) => {
+                      const existingInsight = insightByEventId.get(ev.id);
+                      const isBusy = extractingEventId === ev.id;
+                      return (
+                        <tr key={ev.id}>
+                          <td className="mono">#{ev.id}</td>
+                          <td className="mono">{ev.site_code}</td>
+                          <td className="notes-preview" title={ev.raw_notes}>
+                            {existingInsight?.redacted_notes ?? ev.raw_notes}
+                          </td>
+                          <td>
+                            {existingInsight ? (
+                              <span
+                                className={`badge ${statusBadgeClass(existingInsight.review_status)}`}
+                              >
+                                {existingInsight.review_status}
+                              </span>
+                            ) : (
+                              <span className="badge">not_extracted</span>
+                            )}
+                          </td>
+                          <td>
+                            {existingInsight ? (
+                              <button
+                                type="button"
+                                className="secondary"
+                                onClick={() => setSelectedInsight(existingInsight)}
+                              >
+                                View Insight
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="primary"
+                                disabled={isBusy}
+                                onClick={() => void handleExtract(ev.id)}
+                              >
+                                {isBusy ? "Extracting..." : "Extract Insight"}
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
           </section>
         </>
       )}
@@ -452,7 +614,11 @@ export default function App() {
                   >
                     Insert Missing Fields
                   </button>
-                  <button type="button" onClick={() => void handleReplay(item.id)}>
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={() => void handleReplay(item.id)}
+                  >
                     Patch &amp; Replay
                   </button>
                 </div>
@@ -519,44 +685,46 @@ export default function App() {
         <section className="panel">
           <div className="row-actions" style={{ justifyContent: "space-between", marginTop: 0 }}>
             <h2>Outbound Legacy ERP Sync Outbox</h2>
-            <button type="button" onClick={() => void handleDispatchErp()}>
+            <button type="button" className="primary" onClick={() => void handleDispatchErp()}>
               Dispatch to Legacy ERP
             </button>
           </div>
-          <table>
-            <thead>
-              <tr>
-                <th>Job</th>
-                <th>Event</th>
-                <th>Status</th>
-                <th>Attempts</th>
-                <th>External ERP Ref</th>
-              </tr>
-            </thead>
-            <tbody>
-              {erpJobs.length === 0 ? (
+          <div className="table-wrap">
+            <table>
+              <thead>
                 <tr>
-                  <td colSpan={5}>No ERP sync jobs enqueued yet for tenant {tenantId}.</td>
+                  <th>Job</th>
+                  <th>Event</th>
+                  <th>Status</th>
+                  <th>Attempts</th>
+                  <th>External ERP Ref</th>
                 </tr>
-              ) : (
-                erpJobs.map((job) => (
-                  <tr key={job.id}>
-                    <td>#{job.id}</td>
-                    <td>Event #{job.event_id}</td>
-                    <td>
-                      <span className={`badge ${job.status === "synced" ? "ok" : "warn"}`}>
-                        {job.status}
-                      </span>
-                    </td>
-                    <td>
-                      {job.attempt_count}/{job.max_attempts}
-                    </td>
-                    <td>{job.external_erp_ref ?? "—"}</td>
+              </thead>
+              <tbody>
+                {erpJobs.length === 0 ? (
+                  <tr>
+                    <td colSpan={5}>No ERP sync jobs enqueued yet for tenant {tenantId}.</td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
+                ) : (
+                  erpJobs.map((job) => (
+                    <tr key={job.id}>
+                      <td className="mono">#{job.id}</td>
+                      <td className="mono">Event #{job.event_id}</td>
+                      <td>
+                        <span className={`badge ${statusBadgeClass(job.status)}`}>
+                          {job.status}
+                        </span>
+                      </td>
+                      <td className="mono">
+                        {job.attempt_count}/{job.max_attempts}
+                      </td>
+                      <td className="mono">{job.external_erp_ref ?? "—"}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
         </section>
       )}
     </div>

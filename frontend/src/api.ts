@@ -148,9 +148,11 @@ export function fetchEvents(
 
 export function extractEvent(
   ctx: OperatorHeaders,
-  eventId: number
+  eventId: number,
+  force: boolean = false
 ): Promise<ExtractedInsightRecord> {
-  return apiFetch(`/events/${eventId}/extract`, ctx, { method: "POST" });
+  const qs = force ? "?force=true" : "";
+  return apiFetch(`/events/${eventId}/extract${qs}`, ctx, { method: "POST" });
 }
 
 export function runHybridSearch(
