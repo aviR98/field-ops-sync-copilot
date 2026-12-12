@@ -1,0 +1,386 @@
+"""Grounded structured work-order extraction with offline fallback and optional LLM."""
+
+import json
+import os
+import re
+from typing import Any, Literal
+
+import httpx
+from pydantic import BaseModel, Field
+
+IncidentCategory = Literal[
+    "equipment_failure",
+    "inventory_shrinkage",
+    "safety_hazard",
+    "compliance_gap",
+    "routine_audit",
+]
+UrgencyLevel = Literal["critical", "high", "medium", "low"]
+
+HIGH_VALUE_THRESHOLD_INR = 50_000.0
+AUTO_APPROVE_CONFIDENCE_THRESHOLD = 0.85
+
+SKU_PATTERN = re.compile(r"\b(?:SKU|PART|ITEM)-[A-Z0-9-]{3,16}\b", flags=re.IGNORECASE)
+INR_PATTERN = re.compile(
+    r"(?:₹|INR\.?|Rs\.?)\s*([\d,]+(?:\.\d{1,2})?)(?:\s*(lakh|lakhs|lac|k))?",
+    flags=re.IGNORECASE,
+)
+USD_PATTERN = re.compile(
+    r"\$\s*([\d,]+(?:\.\d{1,2})?)(?:\s*(k))?",
+    flags=re.IGNORECASE,
+)
+USD_TO_INR_RATE = 84.0
+
+
+class ExtractedWorkOrder(BaseModel):
+    """Structured ERP-ready work order extracted from redacted technician notes."""
+
+    incident_category: IncidentCategory
+    urgency: UrgencyLevel
+    sku_codes: list[str] = Field(default_factory=list)
+    estimated_financial_impact_inr: float | None = Field(default=None, ge=0.0)
+    recommended_action: str = Field(..., min_length=1)
+    evidence_spans: list[str] = Field(default_factory=list)
+    confidence_score: float = Field(..., ge=0.0, le=1.0)
+    requires_human_review: bool
+
+
+def _extract_skus(redacted_text: str, payload: dict[str, Any] | None = None) -> list[str]:
+    """Extract unique normalized SKU identifiers from text and telemetry payload."""
+    seen: list[str] = []
+    for match in SKU_PATTERN.findall(redacted_text):
+        normalized = match.upper()
+        if normalized not in seen:
+            seen.append(normalized)
+    if payload:
+        for key in ("sku", "sku_code", "part_number"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                normalized = val.strip().upper()
+                if normalized not in seen:
+                    seen.append(normalized)
+    return seen
+
+
+def _extract_financial_impact_inr(
+    redacted_text: str,
+    payload: dict[str, Any] | None = None,
+) -> float | None:
+    """Parse INR (or USD converted to INR) financial impact from text or payload."""
+    amounts: list[float] = []
+
+    for number_str, unit in INR_PATTERN.findall(redacted_text):
+        value = float(number_str.replace(",", ""))
+        unit_lower = unit.lower()
+        if unit_lower in ("lakh", "lakhs", "lac"):
+            value *= 100_000.0
+        elif unit_lower == "k":
+            value *= 1_000.0
+        amounts.append(value)
+
+    for number_str, unit in USD_PATTERN.findall(redacted_text):
+        value = float(number_str.replace(",", ""))
+        if unit.lower() == "k":
+            value *= 1_000.0
+        amounts.append(round(value * USD_TO_INR_RATE, 2))
+
+    if payload:
+        for key in ("estimated_financial_impact_inr", "impact_inr", "loss_inr"):
+            val = payload.get(key)
+            if isinstance(val, (int, float)) and val >= 0:
+                amounts.append(float(val))
+        usd_val = payload.get("estimated_loss_usd")
+        if isinstance(usd_val, str):
+            match = USD_PATTERN.search(usd_val)
+            if match:
+                val = float(match.group(1).replace(",", ""))
+                amounts.append(round(val * USD_TO_INR_RATE, 2))
+        elif isinstance(usd_val, (int, float)) and usd_val >= 0:
+            amounts.append(round(float(usd_val) * USD_TO_INR_RATE, 2))
+
+    return max(amounts) if amounts else None
+
+
+def _classify_category(text_lower: str) -> tuple[IncidentCategory, str]:
+    """Classify incident category and return the matched cue substring."""
+    safety_cues = (
+        "fire",
+        "spark",
+        "smoke",
+        "leak",
+        "hazard",
+        "injury",
+        "spill",
+        "safety hold",
+        "aag",
+        "khatra",
+        "short circuit",
+        "exposed wire",
+    )
+    for cue in safety_cues:
+        if cue in text_lower:
+            return "safety_hazard", cue
+
+    shrinkage_cues = (
+        "missing",
+        "shortage",
+        "shrinkage",
+        "damaged pallet",
+        "damaged",
+        "stolen",
+        "lost",
+        "expired",
+        "spoilage",
+        "write-off",
+        "gayab",
+        "kam",
+        "toot",
+    )
+    for cue in shrinkage_cues:
+        if cue in text_lower:
+            return "inventory_shrinkage", cue
+
+    equipment_cues = (
+        "broken",
+        "failed",
+        "failure",
+        "malfunction",
+        "offline",
+        "motor",
+        "compressor",
+        "scanner",
+        "printer",
+        "forklift",
+        "battery",
+        "valve",
+        "conveyor",
+        "cooling",
+        "freezer",
+        "kharab",
+        "band",
+        "replaced",
+    )
+    for cue in equipment_cues:
+        if cue in text_lower:
+            return "equipment_failure", cue
+
+    compliance_cues = (
+        "compliance",
+        "audit fail",
+        "seal broken",
+        "expired cert",
+        "fda",
+        "fssai",
+        "osha",
+        "temperature breach",
+        "sla breach",
+        "uncalibrated",
+        "missing log",
+    )
+    for cue in compliance_cues:
+        if cue in text_lower:
+            return "compliance_gap", cue
+
+    return "routine_audit", ""
+
+
+def _classify_urgency(
+    text_lower: str,
+    category: IncidentCategory,
+    impact_inr: float | None,
+) -> tuple[UrgencyLevel, float]:
+    """Infer urgency level and deterministic confidence score."""
+    critical_cues = (
+        "critical",
+        "p1",
+        "safety hold",
+        "fire",
+        "smoke",
+        "spark",
+        "hazard",
+        "down",
+        "halted",
+        "stoppage",
+        "turant",
+        "abhi",
+    )
+    high_cues = (
+        "urgent",
+        "asap",
+        "sla breach",
+        "escalat",
+        "jaldi",
+        "broken",
+        "failed",
+        "damaged",
+        "shortage",
+        "missing",
+    )
+    low_cues = ("routine", "scheduled", "completed", "verified", "normal", "ok", "theek")
+
+    if any(cue in text_lower for cue in critical_cues) or category == "safety_hazard":
+        return "critical", 0.92
+    if (impact_inr is not None and impact_inr > HIGH_VALUE_THRESHOLD_INR) or any(
+        cue in text_lower for cue in high_cues
+    ):
+        return "high", 0.90
+    if any(cue in text_lower for cue in low_cues) and category == "routine_audit":
+        return "low", 0.93
+    if category == "routine_audit":
+        return "low", 0.78
+    return "medium", 0.87
+
+
+def _recommended_action_for(category: IncidentCategory, urgency: UrgencyLevel) -> str:
+    """Return a concise operational next step tailored to category and urgency."""
+    actions: dict[IncidentCategory, str] = {
+        "safety_hazard": "Lock out affected zone, dispatch EHS safety officer, and isolate hazard.",
+        "inventory_shrinkage": (
+            "Freeze affected SKU bin, file shrinkage variance, and trigger cycle recount."
+        ),
+        "equipment_failure": "Create maintenance dispatch ticket and assign backup unit at site.",
+        "compliance_gap": "Log CAPA remediation task and notify site compliance supervisor.",
+        "routine_audit": "Archive inspection log and sync routine status to ERP.",
+    }
+    prefix = "[IMMEDIATE] " if urgency in ("critical", "high") else ""
+    return f"{prefix}{actions[category]}"
+
+
+def _find_verbatim_span(redacted_text: str, cue: str) -> str | None:
+    """Locate the exact-case substring in redacted_text matching a lowercase cue."""
+    if not cue:
+        return None
+    idx = redacted_text.lower().find(cue.lower())
+    if idx == -1:
+        return None
+    # Expand slightly to surrounding clause boundaries up to 80 chars for clear evidence.
+    start = max(0, redacted_text.rfind(" ", 0, max(0, idx - 12)) + 1)
+    end = redacted_text.find(".", idx + len(cue))
+    if end == -1 or end - start > 90:
+        end = min(len(redacted_text), idx + len(cue) + 28)
+    span = redacted_text[start:end].strip(" ,;")
+    return span if span and span in redacted_text else redacted_text[idx : idx + len(cue)]
+
+
+def _heuristic_extract(
+    redacted_text: str,
+    payload: dict[str, Any] | None = None,
+) -> ExtractedWorkOrder:
+    """Deterministic zero-cost extraction used offline or when LLM_API_KEY is unset."""
+    text_lower = redacted_text.lower()
+    skus = _extract_skus(redacted_text, payload)
+    impact_inr = _extract_financial_impact_inr(redacted_text, payload)
+    category, matched_cue = _classify_category(text_lower)
+    urgency, confidence = _classify_urgency(text_lower, category, impact_inr)
+
+    # Ambiguous or very sparse notes should receive lower confidence so HITL can review.
+    if len(redacted_text.strip()) < 15:
+        confidence = min(confidence, 0.65)
+    elif category != "routine_audit" and not matched_cue:
+        confidence = min(confidence, 0.78)
+
+    evidence_spans: list[str] = []
+    cue_span = _find_verbatim_span(redacted_text, matched_cue)
+    if cue_span:
+        evidence_spans.append(cue_span)
+    for sku in skus:
+        sku_idx = redacted_text.lower().find(sku.lower())
+        if sku_idx != -1:
+            verbatim_sku = redacted_text[sku_idx : sku_idx + len(sku)]
+            if verbatim_sku not in evidence_spans:
+                evidence_spans.append(verbatim_sku)
+    if not evidence_spans and redacted_text.strip():
+        snippet = redacted_text.strip()[:80]
+        evidence_spans.append(snippet)
+
+    requires_review = (
+        confidence < AUTO_APPROVE_CONFIDENCE_THRESHOLD
+        or (impact_inr is not None and impact_inr > HIGH_VALUE_THRESHOLD_INR)
+    )
+    return ExtractedWorkOrder(
+        incident_category=category,
+        urgency=urgency,
+        sku_codes=skus,
+        estimated_financial_impact_inr=impact_inr,
+        recommended_action=_recommended_action_for(category, urgency),
+        evidence_spans=evidence_spans,
+        confidence_score=round(confidence, 4),
+        requires_human_review=requires_review,
+    )
+
+
+def _llm_extract(redacted_text: str, api_key: str) -> ExtractedWorkOrder:
+    """Call an OpenAI-compatible chat endpoint on redacted_text and validate JSON output."""
+    base_url = os.getenv("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+    model = os.getenv("LLM_MODEL", "gpt-4o-mini")
+    system_prompt = (
+        "You extract structured ERP work orders from redacted field-ops notes. "
+        "Return ONLY valid JSON matching ExtractedWorkOrder. "
+        "Every entry in evidence_spans MUST be an exact verbatim substring of the input text."
+    )
+    schema_hint = json.dumps(ExtractedWorkOrder.model_json_schema())
+    response = httpx.post(
+        f"{base_url}/chat/completions",
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        json={
+            "model": model,
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": f"{system_prompt}\nSchema: {schema_hint}"},
+                {"role": "user", "content": redacted_text},
+            ],
+        },
+        timeout=20.0,
+    )
+    response.raise_for_status()
+    content = response.json()["choices"][0]["message"]["content"]
+    return ExtractedWorkOrder.model_validate_json(content)
+
+
+def verify_grounding(
+    work_order: ExtractedWorkOrder,
+    redacted_text: str,
+) -> ExtractedWorkOrder:
+    """Verify every evidence_span appears verbatim in redacted_text; downgrade if ungrounded."""
+    spans = work_order.evidence_spans
+    has_ungrounded = (not spans and bool(redacted_text.strip())) or any(
+        not span or span not in redacted_text for span in spans
+    )
+
+    confidence = work_order.confidence_score
+    requires_review = work_order.requires_human_review
+    impact = work_order.estimated_financial_impact_inr
+
+    if has_ungrounded:
+        confidence = min(confidence, 0.65)
+        requires_review = True
+
+    if confidence < AUTO_APPROVE_CONFIDENCE_THRESHOLD or (
+        impact is not None and impact > HIGH_VALUE_THRESHOLD_INR
+    ):
+        requires_review = True
+
+    return work_order.model_copy(
+        update={
+            "confidence_score": round(confidence, 4),
+            "requires_human_review": requires_review,
+        }
+    )
+
+
+def extract_work_order(
+    redacted_text: str,
+    payload: dict[str, Any] | None = None,
+) -> ExtractedWorkOrder:
+    """Extract and ground-verify a structured work order from PII-scrubbed notes."""
+    api_key = os.getenv("LLM_API_KEY", "").strip()
+    if api_key:
+        try:
+            candidate = _llm_extract(redacted_text, api_key)
+        except Exception:
+            candidate = _heuristic_extract(redacted_text, payload)
+    else:
+        candidate = _heuristic_extract(redacted_text, payload)
+
+    return verify_grounding(candidate, redacted_text)

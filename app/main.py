@@ -15,7 +15,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.db import get_db, init_db
-from app.models import ProcessedEvent, QuarantinedEvent, utc_now
+from app.models import ExtractedInsight, ProcessedEvent, QuarantinedEvent, utc_now
+from app.services.extractor import extract_work_order
+from app.services.pii_redactor import redact_pii
 
 
 class JsonFormatter(logging.Formatter):
@@ -154,6 +156,30 @@ class ReplayResponse(BaseModel):
     record: ProcessedEventRecord
 
 
+class ExtractedInsightRecord(BaseModel):
+    """Serialized representation of a PII-scrubbed ExtractedInsight row."""
+
+    id: int
+    event_id: int
+    tenant_id: str
+    redacted_notes: str
+    pii_redacted_count: int
+    structured_data: dict[str, Any]
+    confidence_score: float
+    review_status: Literal["auto_approved", "needs_review", "approved", "rejected"]
+    created_at: str
+    reviewed_at: str | None = None
+
+
+class ReviewQueueResponse(BaseModel):
+    """Paginated response for human-in-the-loop extracted insights queue."""
+
+    items: list[ExtractedInsightRecord]
+    total: int
+    limit: int
+    offset: int
+
+
 @asynccontextmanager
 async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
     """Initialize database tables on startup unless tests override get_db."""
@@ -203,6 +229,28 @@ def _serialize_quarantined(row: QuarantinedEvent) -> QuarantinedEventRecord:
         status=normalized_status,
         created_at=_to_utc_iso(row.created_at),
         replayed_at=_to_utc_iso(row.replayed_at) if row.replayed_at is not None else None,
+    )
+
+
+def _serialize_insight(row: ExtractedInsight) -> ExtractedInsightRecord:
+    """Convert an ExtractedInsight ORM row to its Pydantic response schema."""
+    valid_statuses: tuple[
+        Literal["auto_approved", "needs_review", "approved", "rejected"], ...
+    ] = ("auto_approved", "needs_review", "approved", "rejected")
+    normalized_status: Literal["auto_approved", "needs_review", "approved", "rejected"] = (
+        row.review_status if row.review_status in valid_statuses else "needs_review"  # type: ignore[assignment]
+    )
+    return ExtractedInsightRecord(
+        id=row.id,
+        event_id=row.event_id,
+        tenant_id=row.tenant_id,
+        redacted_notes=row.redacted_notes,
+        pii_redacted_count=row.pii_redacted_count,
+        structured_data=row.structured_data,
+        confidence_score=row.confidence_score,
+        review_status=normalized_status,
+        created_at=_to_utc_iso(row.created_at),
+        reviewed_at=_to_utc_iso(row.reviewed_at) if row.reviewed_at is not None else None,
     )
 
 
@@ -457,4 +505,98 @@ async def replay_quarantined_event(
         quarantine_id=quarantined.id,
         ingest_status=ingest_status,
         record=_serialize_processed(processed_row),
+    )
+
+
+@app.post(
+    "/events/{event_id}/extract",
+    response_model=ExtractedInsightRecord,
+    tags=["extraction"],
+)
+def extract_event_insight(
+    event_id: int,
+    force: bool = Query(default=False, description="Re-run extraction if insight already exists."),
+    db: Session = Depends(get_db),
+) -> ExtractedInsightRecord:
+    """Run pre-LLM PII scrubbing and grounded structured extraction for a processed event."""
+    event = db.get(ProcessedEvent, event_id)
+    if event is None:
+        raise HTTPException(status_code=404, detail=f"Processed event {event_id} not found")
+
+    existing = db.scalar(select(ExtractedInsight).where(ExtractedInsight.event_id == event_id))
+    if existing is not None and not force:
+        return _serialize_insight(existing)
+
+    redaction = redact_pii(event.raw_notes)
+    work_order = extract_work_order(redaction.redacted_text, payload=event.payload)
+    review_status = "needs_review" if work_order.requires_human_review else "auto_approved"
+
+    if existing is not None:
+        existing.redacted_notes = redaction.redacted_text
+        existing.pii_redacted_count = redaction.redaction_count
+        existing.structured_data = work_order.model_dump()
+        existing.confidence_score = work_order.confidence_score
+        existing.review_status = review_status
+        existing.reviewed_at = None
+        insight = existing
+    else:
+        insight = ExtractedInsight(
+            event_id=event.id,
+            tenant_id="default_tenant",
+            redacted_notes=redaction.redacted_text,
+            pii_redacted_count=redaction.redaction_count,
+            structured_data=work_order.model_dump(),
+            confidence_score=work_order.confidence_score,
+            review_status=review_status,
+            created_at=utc_now(),
+        )
+        db.add(insight)
+
+    db.commit()
+    db.refresh(insight)
+    logger.info(
+        "Event insight extracted",
+        extra={
+            "event_data": {
+                "event_id": event.id,
+                "insight_id": insight.id,
+                "pii_redacted_count": insight.pii_redacted_count,
+                "confidence_score": insight.confidence_score,
+                "review_status": insight.review_status,
+            }
+        },
+    )
+    return _serialize_insight(insight)
+
+
+@app.get("/review-queue", response_model=ReviewQueueResponse, tags=["extraction"])
+def list_review_queue(
+    status: Literal["needs_review", "auto_approved", "approved", "rejected", "all"] = Query(
+        default="needs_review",
+        description="Filter insights by review_status (use 'all' for full list).",
+    ),
+    limit: int = Query(default=50, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+) -> ReviewQueueResponse:
+    """Return paginated extracted insights awaiting or completed in HITL review."""
+    base_stmt = select(ExtractedInsight)
+    count_stmt = select(func.count(ExtractedInsight.id))
+
+    if status != "all":
+        base_stmt = base_stmt.where(ExtractedInsight.review_status == status)
+        count_stmt = count_stmt.where(ExtractedInsight.review_status == status)
+
+    total = int(db.scalar(count_stmt) or 0)
+    rows = db.scalars(
+        base_stmt.order_by(ExtractedInsight.created_at.desc(), ExtractedInsight.id.desc())
+        .offset(offset)
+        .limit(limit)
+    ).all()
+
+    return ReviewQueueResponse(
+        items=[_serialize_insight(row) for row in rows],
+        total=total,
+        limit=limit,
+        offset=offset,
     )
