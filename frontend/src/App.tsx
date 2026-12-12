@@ -107,6 +107,7 @@ export default function App() {
   const [healNewKey, setHealNewKey] = useState("site_code");
   const [healDefaultKey, setHealDefaultKey] = useState("site_code");
   const [healDefaultVal, setHealDefaultVal] = useState("BLR-WH-01");
+  const [isBulkHealing, setIsBulkHealing] = useState(false);
 
   const [reviewItems, setReviewItems] = useState<ExtractedInsightRecord[]>([]);
   const [erpJobs, setErpJobs] = useState<ErpSyncJobRecord[]>([]);
@@ -579,6 +580,7 @@ export default function App() {
   }
 
   async function handleBulkHeal() {
+    setIsBulkHealing(true);
     try {
       const fieldRenames: Record<string, string> = {};
       if (healOldKey.trim() && healNewKey.trim()) {
@@ -588,13 +590,30 @@ export default function App() {
       if (healDefaultKey.trim() && healDefaultVal.trim()) {
         defaultValues[healDefaultKey.trim()] = healDefaultVal.trim();
       }
-      const summary = await bulkHealQuarantine(ctx, {
-        field_renames: fieldRenames,
-        default_values: defaultValues,
-      });
+
+      const batchLimit = 2000;
+      let totalMatched = 0;
+      let totalReplayed = 0;
+      let lastStillQuarantined = 0;
+
+      for (let round = 0; round < 5; round += 1) {
+        const summary = await bulkHealQuarantine(ctx, {
+          field_renames: fieldRenames,
+          default_values: defaultValues,
+          limit: batchLimit,
+        });
+        totalMatched += summary.matched;
+        totalReplayed += summary.replayed;
+        lastStillQuarantined = summary.still_quarantined;
+        if (summary.matched < batchLimit || summary.replayed === 0 || summary.still_quarantined > 0) {
+          break;
+        }
+      }
+
+      setSelectedQuarantineId(null);
       setBanner({
         kind: "info",
-        text: `Bulk auto-heal: ${summary.replayed} of ${summary.matched} replayed (${summary.still_quarantined} still quarantined).`,
+        text: `Bulk auto-heal: ${totalReplayed} of ${totalMatched} replayed (${lastStillQuarantined} still quarantined).`,
       });
       await refreshActiveView();
     } catch (err) {
@@ -602,6 +621,8 @@ export default function App() {
         kind: "error",
         text: err instanceof Error ? err.message : "Bulk auto-heal failed.",
       });
+    } finally {
+      setIsBulkHealing(false);
     }
   }
 
@@ -813,6 +834,7 @@ export default function App() {
               onHealNewKeyChange={setHealNewKey}
               onHealDefaultKeyChange={setHealDefaultKey}
               onHealDefaultValChange={setHealDefaultVal}
+              isBulkHealing={isBulkHealing}
               onBulkHeal={() => void handleBulkHeal()}
             />
           )}

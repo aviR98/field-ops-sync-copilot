@@ -20,6 +20,7 @@ interface QuarantineViewProps {
   onHealNewKeyChange: (val: string) => void;
   onHealDefaultKeyChange: (val: string) => void;
   onHealDefaultValChange: (val: string) => void;
+  isBulkHealing?: boolean;
   onBulkHeal: () => void;
 }
 
@@ -37,6 +38,7 @@ export function QuarantineView({
   onHealNewKeyChange,
   onHealDefaultKeyChange,
   onHealDefaultValChange,
+  isBulkHealing = false,
   onBulkHeal,
 }: QuarantineViewProps) {
   const columns = useMemo<DataTableColumnDef<QuarantinedEventRecord>[]>(
@@ -115,9 +117,9 @@ export function QuarantineView({
               payloads for <span className="font-mono">{tenantId}</span>.
             </p>
           </div>
-          <Button variant="primary" size="md" onClick={onBulkHeal}>
+          <Button variant="primary" size="md" disabled={isBulkHealing} onClick={onBulkHeal}>
             <Wand2 className="h-3.5 w-3.5" strokeWidth={1.5} />
-            <span>Run Bulk Auto-Heal</span>
+            <span>{isBulkHealing ? "Healing..." : "Run Bulk Auto-Heal"}</span>
           </Button>
         </div>
 

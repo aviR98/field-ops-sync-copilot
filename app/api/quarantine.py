@@ -171,7 +171,7 @@ def bulk_heal_quarantined_events(
             QuarantinedEvent.tenant_id == context.tenant_id,
             QuarantinedEvent.status == "quarantined",
         )
-        .order_by(QuarantinedEvent.id.asc())
+        .order_by(QuarantinedEvent.id.desc())
         .limit(payload.limit)
     ).all()
 
