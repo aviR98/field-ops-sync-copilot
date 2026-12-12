@@ -18,27 +18,49 @@
 
 ```mermaid
 flowchart LR
-    Edge["Mobile Field Clients & Legacy ERP Batches"] -->|"TLS (Caddy) -> POST /ingest (JWT / OIDC / X-API-Key)"| Gateway["FastAPI Security & Ingestion Gateway<br/>(Body Caps, Rate Limiter, Pydantic v2, Idempotency)"]
+    %% External Clients
+    Edge["Mobile Field Clients &<br/>Legacy ERP Batches"]
+    UI["React 19 + TypeScript<br/>Ops Console (frontend/)"]
 
-    Gateway -->|"Valid + New Key (200)"| EventsDB[("processed_events + Postgres RLS<br/>GET /events")]
-    Gateway -->|"Repeat Key (200 / 409)"| Dedup["Tenant-Scoped Idempotency Guard<br/>(duplicate_ignored / conflict)"]
-    Gateway -->|"Schema Drift (202)"| DLQ[("quarantined_events<br/>GET /quarantine")]
-    DLQ -->|"Patch, Bulk Heal & Replay (ops_manager / admin)"| Replay["Atomic Replay Transaction<br/>POST /quarantine/{id}/replay"]
+    %% Perimeter & Gateway
+    Edge -->|"HTTPS (JWT / OIDC / X-API-Key)"| Proxy["Caddy TLS Proxy (:443)<br/>+ Hardened Nginx (:8080)"]
+    UI -->|"HTTPS (Bearer JWT + CSP)"| Proxy
+    Proxy --> Gateway["FastAPI Security & Ingestion Gateway<br/>(Body Caps, Rate Limiter, RBAC, Pydantic v2)"]
+
+    %% Shared Distributed State
+    Gateway <-->|"Rate Limits &<br/>Circuit State"| DistState[("Distributed State<br/>(Redis RESP2 / Postgres)")]
+
+    %% Ingestion & DLQ Paths
+    Gateway -->|"Valid + New Key (200)"| EventsDB[("processed_events + Postgres RLS<br/>(Redacted Search View)")]
+    Gateway -->|"Repeat Key (200 / 409)"| Dedup["Tenant Idempotency Guard<br/>(duplicate_ignored / payload_hash 409)"]
+    Gateway -->|"Schema Drift (202)"| DLQ[("quarantined_events<br/>(Dead-Letter Queue)")]
+    DLQ -->|"Patch / Bulk Heal (SAVEPOINT)"| Replay["Atomic Replay Transaction<br/>POST /quarantine/replay"]
     Replay --> EventsDB
 
-    EventsDB -->|"POST /events/{id}/extract"| PII["Pre-LLM PII & Secret Redactor<br/>([REDACTED_PHONE / EMAIL / GOV_ID / CARD / IP / SECRET / PERSON])"]
-    PII --> Extractor["Grounded Structured Extractor<br/>(Prompt Guard + Span Verifier)"]
-    Extractor -->|"Confidence >= cutoff & <= ₹50k"| Outbox["Transactional ERP Outbox<br/>(SSRF Guard + HMAC Sign + CircuitBreaker)"]
-    Extractor -->|"Low Confidence / High Value / Injection Cue"| ReviewQueue["GET /review-queue<br/>(needs_review -> HITL Decision)"]
-    ReviewQueue -->|"Approved"| Outbox
+    %% Search & Audit
+    Gateway <-->|"GET /search (RRF k=60)"| Search["Tenant-Isolated Hybrid Search<br/>(pgvector HNSW + GIN / BM25)"]
+    EventsDB --> Search
+    Gateway -->|"RBAC Mutations, Logins & Revocations"| AuditDB[("Immutable AuditLog +<br/>RevokedTokens (jti)")]
 
-    EventsDB --> Search["Tenant-Isolated Hybrid Search<br/>(pgvector HNSW + GIN / BM25 RRF)<br/>GET /search"]
-    UI["React 19 + TypeScript Ops Console (frontend/)"] --> Search
-    UI --> DLQ
-    UI --> ReviewQueue
-    UI --> Outbox
-    UI -->|"RBAC Mutations & Logins"| AuditDB[("Immutable AuditLog + RevokedTokens<br/>GET /audit-logs")]
-    Evals["50-Case Golden Eval Harness (evals/)"] -.->|"CI Quality Gates"| Extractor
+    %% Extraction, PII & HITL Routing
+    EventsDB -->|"POST /events/{id}/extract"| PII["Pre-LLM PII & Secret Redactor<br/>(PHONE, EMAIL, GOV_ID, CARD, IP, SECRET, PERSON)"]
+    PII --> Extractor["Grounded Structured Extractor<br/>(OpenAI / Ollama / Heuristic + Span Verifier)"]
+
+    Extractor -->|"Confidence >= cutoff & <= ₹50k"| Outbox[("Transactional ERP Outbox<br/>(SSRF Guard + HMAC-SHA256)")]
+    Extractor -->|"Low Confidence / High Value / Injection"| ReviewQueue["HITL Review Queue<br/>(needs_review)"]
+    ReviewQueue -.->|"Critical / > ₹50k"| Alerts["Slack / Teams<br/>Block Kit Alerts"]
+    ReviewQueue -->|"Approved"| Outbox
+    ReviewQueue -->|"Rejected"| Rejected["Terminal: Rejected<br/>(Audit Logged)"]
+
+    %% Outbound Delivery
+    Outbox <--> DistState
+    Outbox -->|"CircuitBreaker Protected"| Sinks["Downstream Sinks<br/>(Legacy ERP Webhook / Postgres Upsert)"]
+
+    %% CI/CD Governance
+    subgraph CI ["Offline CI/CD Quality Gate"]
+        Evals["50-Case Golden Eval Harness<br/>(evals/run_evals.py)"]
+    end
+    Evals -.->|"Blocks Deploy on Regression"| Extractor
 ```
 
 ---
