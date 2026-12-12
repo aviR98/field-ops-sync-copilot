@@ -20,6 +20,12 @@ class ProcessedEvent(Base):
     __tablename__ = "processed_events"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default="default_tenant",
+        index=True,
+    )
     idempotency_key: Mapped[str] = mapped_column(
         String(255),
         unique=True,
@@ -43,6 +49,12 @@ class QuarantinedEvent(Base):
     __tablename__ = "quarantined_events"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default="default_tenant",
+        index=True,
+    )
     raw_payload: Mapped[Any] = mapped_column(JSON, nullable=False)
     error_reason: Mapped[str] = mapped_column(Text, nullable=False)
     source_hint: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -100,4 +112,24 @@ class ExtractedInsight(Base):
     reviewed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
+    )
+
+
+class AuditLog(Base):
+    """Immutable RBAC audit trail for sensitive operator actions."""
+
+    __tablename__ = "audit_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    actor_role: Mapped[str] = mapped_column(String(32), nullable=False)
+    actor_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    action: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    resource_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    resource_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    details: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
     )

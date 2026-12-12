@@ -4,7 +4,7 @@ import os
 from collections.abc import Generator
 
 from dotenv import load_dotenv
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Engine, create_engine, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -38,10 +38,25 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expi
 
 
 def init_db(bind_engine: Engine | None = None) -> None:
-    """Register ORM models and create missing database tables."""
+    """Register ORM models, create missing tables, and apply safe additive column upgrades."""
     import app.models  # noqa: F401
 
-    Base.metadata.create_all(bind=bind_engine or engine)
+    target_engine = bind_engine or engine
+    Base.metadata.create_all(bind=target_engine)
+
+    # Ensure pre-existing SQLite/Postgres databases gain additive tenant_id columns safely.
+    inspector = inspect(target_engine)
+    for table_name in ("processed_events", "quarantined_events"):
+        if inspector.has_table(table_name):
+            cols = {col["name"] for col in inspector.get_columns(table_name)}
+            if "tenant_id" not in cols:
+                with target_engine.begin() as conn:
+                    conn.execute(
+                        text(
+                            f"ALTER TABLE {table_name} "
+                            "ADD COLUMN tenant_id VARCHAR(64) NOT NULL DEFAULT 'default_tenant'"
+                        )
+                    )
 
 
 def get_db() -> Generator[Session, None, None]:
