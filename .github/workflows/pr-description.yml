@@ -1,0 +1,118 @@
+name: Auto PR Description
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  generate-pr-description:
+    # Skip external fork PRs where GitHub withholds secrets & write tokens
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Generate & Update PR Description
+        uses: actions/github-script@v7
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        with:
+          script: |
+            const { execSync } = require('child_process');
+            const pr = context.payload.pull_request;
+            const baseSha = pr.base.sha;
+            const headSha = pr.head.sha;
+
+            // 1. Gather commits, diff stats, and changed files
+            const commits = execSync(`git log --no-merges --pretty=format:"- %s (\`%h\`)" ${baseSha}..${headSha}`)
+              .toString().trim() || '- No commits found';
+            const diffStat = execSync(`git diff --stat ${baseSha}..${headSha}`).toString().trim();
+            const changedFiles = execSync(`git diff --name-only ${baseSha}..${headSha}`)
+              .toString().trim().split('\n').filter(Boolean);
+
+            // 2. Categorize touched areas & flag high-risk changes
+            const buckets = {
+              Backend: changedFiles.filter(f => f.startsWith('app/')),
+              Frontend: changedFiles.filter(f => f.startsWith('frontend/')),
+              Migrations: changedFiles.filter(f => f.startsWith('alembic/')),
+              'Tests & Evals': changedFiles.filter(f => f.startsWith('tests/') || f.startsWith('evals/')),
+              'Infra & CI': changedFiles.filter(f => f.startsWith('.github/') || /Dockerfile|docker-compose|Caddyfile|Makefile/.test(f)),
+            };
+
+            const riskFlags = [];
+            if (buckets.Migrations.length) {
+              riskFlags.push('Database migration included (`alembic/`) — verify `upgrade` & `downgrade`.');
+            }
+            if (changedFiles.some(f => f.includes('security.py') || f.includes('auth.py') || f.includes('url_guard.py'))) {
+              riskFlags.push('Security/Auth boundary modified — run `make security`.');
+            }
+            if (changedFiles.some(f => f.includes('extractor.py') || f.includes('pii_redactor.py'))) {
+              riskFlags.push('AI extraction/PII logic changed — verify `make eval` gates pass.');
+            }
+
+            // 3. Generate AI summary via free Gemini API key (with graceful fallback)
+            let aiSummary = '';
+            if (process.env.GEMINI_API_KEY) {
+              const rawDiff = execSync(`git diff ${baseSha}..${headSha} -- . ':(exclude)*lock*' ':(exclude)*.jsonl'`)
+                .toString().slice(0, 12000);
+              const prompt = `Summarize this GitHub PR in 3-5 concise bullet points for a senior engineer reviewer. Focus on architectural intent, behavior changes, and edge cases:\n\nCommits:\n${commits}\n\nDiff:\n${rawDiff}`;
+              try {
+                const res = await fetch(
+                  `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${process.env.GEMINI_API_KEY}`,
+                  {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
+                  }
+                );
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const data = await res.json();
+                const text = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+                if (text) aiSummary = `### AI Summary\n${text}\n\n`;
+              } catch (err) {
+                core.warning(`Gemini AI summary skipped (using deterministic fallback): ${err.message}`);
+              }
+            }
+
+            // 4. Build structured markdown block
+            const areaLines = Object.entries(buckets)
+              .filter(([, files]) => files.length > 0)
+              .map(([name, files]) => `- **${name}** (${files.length}): ${files.slice(0, 5).map(f => `\`${f}\``).join(', ')}${files.length > 5 ? ` +${files.length - 5} more` : ''}`)
+              .join('\n');
+
+            const riskBlock = riskFlags.length
+              ? `### Review Checklist & Risk Flags\n${riskFlags.map(r => `- [ ] ${r}`).join('\n')}\n\n`
+              : '';
+
+            const START = '<!-- auto-pr-summary:start -->';
+            const END = '<!-- auto-pr-summary:end -->';
+            const generatedBlock = [
+              START,
+              '## Automated PR Summary',
+              '',
+              aiSummary + `### Areas Touched\n${areaLines || '- Miscellaneous files'}\n`,
+              riskBlock + `### Commits\n${commits}\n`,
+              `<details><summary>Diff Stat (${changedFiles.length} files)</summary>\n\n\`\`\`text\n${diffStat}\n\`\`\`\n</details>`,
+              END,
+            ].join('\n');
+
+            // 5. Merge safely without overwriting human-written PR notes
+            const currentBody = pr.body || '';
+            const markerRegex = new RegExp(`${START}[\\s\\S]*?${END}`);
+            const updatedBody = markerRegex.test(currentBody)
+              ? currentBody.replace(markerRegex, generatedBlock)
+              : (currentBody ? `${currentBody}\n\n---\n\n${generatedBlock}` : generatedBlock);
+
+            await github.rest.pulls.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: pr.number,
+              body: updatedBody,
+            });
