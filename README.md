@@ -47,12 +47,12 @@ flowchart LR
 
 | # | Real-World FDE Problem | Production Failure Mode | Architectural Solution | Key Code Artifacts |
 | --- | --- | --- | --- | --- |
-| 1 | **Dirty, Unreliable Edge Ingestion** | Flaky 4G mobile retries trigger duplicate ERP work orders; check-then-insert races fail under concurrency. | Client `idempotency_key` validated with Pydantic v2, backed by a DB `UNIQUE` index and `IntegrityError` rollback/re-fetch recovery. | [`app/main.py`](app/main.py), [`app/models.py`](app/models.py) |
-| 2 | **Schema Drift & Legacy ERP Sync** | Unpatched firmware or AS/400 connectors emit missing fields, empty keys, or stringified payloads that get dropped on `422`. | `AuditEvent.model_validate()` catches `ValidationError`, persists drifted payloads to `quarantined_events` (`HTTP 202`), and supports inline patch & replay. | [`app/main.py`](app/main.py), [`app/models.py`](app/models.py), [`tests/test_ingest.py`](tests/test_ingest.py) |
+| 1 | **Dirty, Unreliable Edge Ingestion** | Flaky 4G mobile retries trigger duplicate ERP work orders; check-then-insert races fail under concurrency. | Client `idempotency_key` validated with Pydantic v2, backed by a DB `UNIQUE` index and `IntegrityError` rollback/re-fetch recovery. | [`app/api/ingest.py`](app/api/ingest.py), [`app/schemas.py`](app/schemas.py), [`app/models.py`](app/models.py) |
+| 2 | **Schema Drift & Legacy ERP Sync** | Unpatched firmware or AS/400 connectors emit missing fields, empty keys, or stringified payloads that get dropped on `422`. | `AuditEvent.model_validate()` catches `ValidationError`, persists drifted payloads to `quarantined_events` (`HTTP 202`), and supports inline patch & replay. | [`app/api/quarantine.py`](app/api/quarantine.py), [`app/models.py`](app/models.py), [`tests/test_ingest.py`](tests/test_ingest.py) |
 | 3 | **Unstructured Data Extraction & Grounding** | Unconstrained LLM JSON hallucinates SKUs, omits currency impact, or invents non-existent failure evidence. | Strict `ExtractedWorkOrder` schema + `verify_grounding()` checking every `evidence_span` verbatim in `redacted_notes`, downgrading ungrounded outputs `< 0.70`. | [`app/services/extractor.py`](app/services/extractor.py), [`tests/test_extraction.py`](tests/test_extraction.py) |
 | 4 | **Hybrid Retrieval over Multi-Tenant Docs** | Pure vector search misses exact `SKU-XXXXX` / `site_code` tokens; naive vector stores risk cross-tenant leakage. | SQL `WHERE tenant_id = ?` pre-filtering + BM25 lexical scoring with identifier boost + 128-dim cosine similarity fused via Reciprocal Rank Fusion (`k=60`). | [`app/services/hybrid_search.py`](app/services/hybrid_search.py), [`tests/test_hybrid_search.py`](tests/test_hybrid_search.py) |
 | 5 | **Silent AI Degradation & Evaluation** | Prompt, regex, or heuristic edits silently regress PII scrubbing, Hindi/English classification, or SKU extraction in production. | 50-example golden dataset (`evals/golden_dataset.jsonl`) + CI runner enforcing hard pass/fail gates and outputting JSON + Markdown reports. | [`evals/golden_dataset.jsonl`](evals/golden_dataset.jsonl), [`evals/run_evals.py`](evals/run_evals.py), [`tests/test_evals.py`](tests/test_evals.py) |
-| 6 | **Human-in-the-Loop (HITL) Exception Triage** | High-value write-offs (`> ₹50,000`) or low-confidence extractions need fast operator sign-off with source context. | Confidence/financial threshold router + 3-tab React Ops Console highlighting verbatim `evidence_spans`, inline quarantine JSON repair, and Approve/Reject actions. | [`frontend/src/App.tsx`](frontend/src/App.tsx), [`frontend/src/api.ts`](frontend/src/api.ts), [`app/main.py`](app/main.py) |
+| 6 | **Human-in-the-Loop (HITL) Exception Triage** | High-value write-offs (`> ₹50,000`) or low-confidence extractions need fast operator sign-off with source context. | Confidence/financial threshold router + 3-tab React Ops Console highlighting verbatim `evidence_spans`, inline quarantine JSON repair, and Approve/Reject actions. | [`frontend/src/App.tsx`](frontend/src/App.tsx), [`frontend/src/api.ts`](frontend/src/api.ts), [`app/api/extraction.py`](app/api/extraction.py) |
 | 7 | **Enterprise Security, RBAC & PII Redaction** | Technician notes leak phone numbers, emails, and names to LLMs/logs; field techs lack authorization for financial sign-offs or exports. | Deterministic pre-LLM `redact_pii()`, header-based `X-Tenant-ID` & `X-Operator-Role` RBAC (`require_roles`), and immutable `AuditLog` tracking all mutations. | [`app/services/pii_redactor.py`](app/services/pii_redactor.py), [`app/security.py`](app/security.py) |
 | 8 | **Ambiguous Scoping & Production Operations** | Stakeholders lack clear trade-off framing, and on-call engineers lack index tuning, P95 debugging, or rollback playbooks. | Executive VP-ready scoping & trade-off memo plus production PostgreSQL indexing, latency triage, and backup/rollback runbook. | [`docs/SCOPING_MEMO.md`](docs/SCOPING_MEMO.md), [`docs/RUNBOOK.md`](docs/RUNBOOK.md) |
 
@@ -93,7 +93,7 @@ Executed via `make eval` across 50 tricky field-operations cases (mixed Hindi/En
 | **SKU Extraction F1** | **`100.00%`** | `>= 90%` | **PASS** |
 | **Evidence Grounding Rate** | **`100.00%`** | `>= 95%` | **PASS** |
 | **HITL Routing Accuracy** | **`100.00%`** | informational | **INFO** |
-| **P95 Extraction Latency** | **`0.032 ms`** | — | **PASS** |
+| **P95 Extraction Latency** | **`0.031 ms`** | — | **PASS** |
 
 ---
 
@@ -113,8 +113,8 @@ cp .env.example .env
 # 3a. Local SQLite mode (zero-install default for rapid local testing)
 echo "DATABASE_URL=sqlite:///./field_ops.db" > .env
 
-# 3b. OR PostgreSQL 16 mode via Docker Compose
-# docker compose up -d
+# 3b. OR Full-Stack Docker Compose (Postgres 16 + Alembic + FastAPI on :8000 + React UI on :3000)
+# docker compose up --build -d
 
 # 4. Start FastAPI server on http://127.0.0.1:8000 (Swagger UI at /docs)
 make run
