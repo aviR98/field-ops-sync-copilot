@@ -68,7 +68,11 @@ def test_jwt_mode_enforces_bearer_tokens_and_blocks_forged_headers(
     # 2. Dev token issuer disabled in jwt mode -> 403
     assert client.post("/auth/token", json={"tenant_id": "t1", "role": "admin"}).status_code == 403
     # 3. Invalid signature / expired token -> 401
-    bad_token = create_access_token("tenant_x", "admin", secret="wrong-secret")
+    bad_token = create_access_token(
+        "tenant_x",
+        "admin",
+        secret="wrong-secret-key-at-least-32-bytes-long",
+    )
     assert (
         client.get("/events", headers={"Authorization": f"Bearer {bad_token}"}).status_code == 401
     )
