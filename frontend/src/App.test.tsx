@@ -460,8 +460,13 @@ describe("Ops Control Plane E2E Flows", () => {
     const user = userEvent.setup();
     render(<App />);
 
-    // 0. Starts at Demo Login Gate -> 1-click preset signs in via /auth/demo-login
+    // 0. Starts at clean Demo Login Gate (custom form collapsed by default) -> 1-click preset signs in
     expect(screen.getByText(/1-Click Demo Workspaces/i)).toBeInTheDocument();
+    expect(screen.queryByLabelText("Operator Email")).not.toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: /Custom tenant, role, or production password login/i })
+    );
+    expect(screen.getByLabelText("Operator Email")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /Ops Manager — BLR Retail/i }));
 
     // 1. Lazy tab loading: Telemetry initial load fetches 1 login + 3 data calls = 4 calls total
