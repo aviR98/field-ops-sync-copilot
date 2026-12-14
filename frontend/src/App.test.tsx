@@ -628,6 +628,7 @@ describe("Ops Control Plane E2E Flows", () => {
     expect(screen.queryByRole("button", { name: /Dead-Letter Quarantine/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /ERP Sync Outbox/i })).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Upload CSV or JSONL batch")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Logout" })).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /Help & Role Guide/i }));
     await waitFor(() =>

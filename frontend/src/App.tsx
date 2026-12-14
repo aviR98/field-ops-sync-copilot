@@ -806,6 +806,7 @@ export default function App() {
             setBanner(null);
             void refreshActiveView();
           }}
+          onSignOut={handleSignOut}
         />
 
         <main id="main-content" className="mx-auto w-full max-w-7xl flex-1 p-5 sm:p-6">

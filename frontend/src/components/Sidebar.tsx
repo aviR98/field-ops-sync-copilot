@@ -107,7 +107,7 @@ export function Sidebar({
     <aside
       aria-label="Primary Navigation"
       className={cn(
-        "flex shrink-0 flex-col border-b border-zinc-200/80 bg-white lg:min-h-screen lg:border-r lg:border-b-0 transition-all duration-150",
+        "flex shrink-0 flex-col border-b border-zinc-200/80 bg-white lg:sticky lg:top-0 lg:h-screen lg:overflow-y-auto lg:border-r lg:border-b-0 transition-all duration-150",
         collapsed ? "lg:w-16" : "lg:w-64"
       )}
     >

@@ -1,4 +1,4 @@
-import { Plus, RefreshCw, Search, Upload } from "lucide-react";
+import { LogOut, Plus, RefreshCw, Search, Upload } from "lucide-react";
 import { ChangeEvent } from "react";
 import { OperatorRole } from "../api.ts";
 import { cn } from "../lib/utils.ts";
@@ -30,6 +30,7 @@ interface TopbarProps {
   onOpenIngest: () => void;
   onUploadBatch: (e: ChangeEvent<HTMLInputElement>) => void;
   onRefresh: () => void;
+  onSignOut: () => void;
 }
 
 export function Topbar({
@@ -41,6 +42,7 @@ export function Topbar({
   onOpenIngest,
   onUploadBatch,
   onRefresh,
+  onSignOut,
 }: TopbarProps) {
   return (
     <header className="sticky top-0 z-20 flex min-h-14 flex-wrap items-center justify-between gap-3 border-b border-zinc-200/80 bg-white/95 px-5 py-2 backdrop-blur-xs">
@@ -93,6 +95,11 @@ export function Topbar({
             strokeWidth={1.5}
           />
           <span>Refresh</span>
+        </Button>
+
+        <Button variant="ghost" size="md" onClick={onSignOut} aria-label="Logout">
+          <LogOut className="h-3.5 w-3.5 text-zinc-500" strokeWidth={1.5} />
+          <span>Logout</span>
         </Button>
       </div>
     </header>
