@@ -45,18 +45,20 @@ export function Sidebar({
   onTriggerQuickSearch,
   onSignOut,
 }: SidebarProps) {
-  const navItems: Array<{
+  const allNavItems: Array<{
     id: ActiveTab;
     label: string;
     icon: typeof Activity;
     count?: number;
     alert?: boolean;
+    roles: OperatorRole[];
   }> = [
     {
       id: "telemetry",
       label: "Live Telemetry & Search",
       icon: Activity,
       count: metrics?.processed_events_total ?? 0,
+      roles: ["field_tech", "ops_manager", "admin"],
     },
     {
       id: "quarantine",
@@ -64,6 +66,7 @@ export function Sidebar({
       icon: AlertTriangle,
       count: metrics?.quarantined_open_total ?? 0,
       alert: (metrics?.quarantined_open_total ?? 0) > 0,
+      roles: ["ops_manager", "admin"],
     },
     {
       id: "review",
@@ -71,24 +74,34 @@ export function Sidebar({
       icon: CheckSquare,
       count: metrics?.insights_needs_review_total ?? 0,
       alert: (metrics?.insights_needs_review_total ?? 0) > 0,
+      roles: ["field_tech", "ops_manager", "admin"],
     },
     {
       id: "erp",
       label: "ERP Sync Outbox",
       icon: Box,
       count: metrics?.erp_pending_total ?? 0,
+      roles: ["ops_manager", "admin"],
     },
     {
       id: "settings",
-      label: "Workspace & API Keys",
+      label:
+        role === "admin"
+          ? "Workspace & API Keys"
+          : role === "ops_manager"
+            ? "Workspace & Policy"
+            : "Workspace & Usage",
       icon: Settings,
+      roles: ["field_tech", "ops_manager", "admin"],
     },
     {
       id: "help",
       label: "Help & Role Guide",
       icon: HelpCircle,
+      roles: ["field_tech", "ops_manager", "admin"],
     },
   ];
+  const navItems = allNavItems.filter((item) => item.roles.includes(role));
 
   return (
     <aside

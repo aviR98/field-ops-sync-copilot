@@ -203,58 +203,57 @@ export function SettingsView({
         </div>
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 md:col-span-2">
-          {availableTemplates.map((tpl) => {
-            const isActive = activeSchema?.template_key === tpl.template_key;
-            return (
-              <div
-                key={tpl.template_key}
-                className={cn(
-                  "flex flex-col justify-between rounded-lg border p-3.5 transition-colors",
-                  isActive
-                    ? "border-zinc-900 bg-zinc-50/90"
-                    : "border-zinc-200/80 bg-white hover:border-zinc-300"
-                )}
-              >
-                <div>
-                  <div className="text-[13px] font-semibold text-zinc-900">{tpl.name}</div>
-                  <p className="mt-1 text-xs leading-relaxed text-zinc-500">{tpl.description}</p>
+          {availableTemplates
+            .filter((tpl) => role !== "field_tech" || activeSchema?.template_key === tpl.template_key)
+            .map((tpl) => {
+              const isActive = activeSchema?.template_key === tpl.template_key;
+              return (
+                <div
+                  key={tpl.template_key}
+                  className={cn(
+                    "flex flex-col justify-between rounded-lg border p-3.5 transition-colors",
+                    isActive
+                      ? "border-zinc-900 bg-zinc-50/90"
+                      : "border-zinc-200/80 bg-white hover:border-zinc-300"
+                  )}
+                >
+                  <div>
+                    <div className="text-[13px] font-semibold text-zinc-900">{tpl.name}</div>
+                    <p className="mt-1 text-xs leading-relaxed text-zinc-500">{tpl.description}</p>
+                  </div>
+                  {role !== "field_tech" && (
+                    <div className="mt-3">
+                      <Button
+                        variant={isActive ? "secondary" : "primary"}
+                        size="sm"
+                        className="w-full"
+                        disabled={isActive}
+                        onClick={() => onActivateTemplate(tpl.template_key)}
+                      >
+                        {isActive ? "Active Template" : `Activate ${tpl.name}`}
+                      </Button>
+                    </div>
+                  )}
                 </div>
-                <div className="mt-3">
-                  <Button
-                    variant={isActive ? "secondary" : "primary"}
-                    size="sm"
-                    className="w-full"
-                    disabled={isActive || role === "field_tech"}
-                    onClick={() => onActivateTemplate(tpl.template_key)}
-                  >
-                    {isActive ? "Active Template" : `Activate ${tpl.name}`}
-                  </Button>
-                </div>
-              </div>
-            );
-          })}
+              );
+            })}
         </div>
       </section>
 
-      {/* 3. Workspace Policy, Outbound Sinks & Slack Alerts */}
-      <section className="grid grid-cols-1 gap-4 rounded-lg border border-zinc-200/80 bg-white p-5 md:grid-cols-3">
-        <div>
-          <h2 className="text-sm font-semibold text-zinc-900">
-            Workspace Policy, Outbound Sinks &amp; Slack Alerts
-          </h2>
-          <p className="mt-1 text-xs text-zinc-500">
-            Configure HITL cutoffs, BYOM LLM provider, HMAC-signed ERP webhooks or Postgres upsert
-            targets, and Slack escalation alerts.
-          </p>
-        </div>
+      {/* 3. Workspace Policy, Outbound Sinks & Slack Alerts (Ops Manager / Admin only) */}
+      {role !== "field_tech" && (
+        <section className="grid grid-cols-1 gap-4 rounded-lg border border-zinc-200/80 bg-white p-5 md:grid-cols-3">
+          <div>
+            <h2 className="text-sm font-semibold text-zinc-900">
+              Workspace Policy, Outbound Sinks &amp; Slack Alerts
+            </h2>
+            <p className="mt-1 text-xs text-zinc-500">
+              Configure HITL cutoffs, BYOM LLM provider, HMAC-signed ERP webhooks or Postgres upsert
+              targets, and Slack escalation alerts.
+            </p>
+          </div>
 
-        <div className="md:col-span-2">
-          {role === "field_tech" ? (
-            <div className="rounded-md border border-zinc-200 bg-zinc-50 px-3.5 py-2.5 text-xs text-zinc-600">
-              Ops Manager or Admin role is required to view or modify tenant extraction and sink
-              rules.
-            </div>
-          ) : (
+          <div className="md:col-span-2">
             <form className="space-y-4" onSubmit={onSaveConfig}>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <label className="block space-y-1 text-xs font-medium text-zinc-700">
@@ -428,32 +427,27 @@ export function SettingsView({
                 </Button>
               </div>
             </form>
-          )}
-        </div>
-      </section>
-
-      {/* 4. Scoped Ingestion & ERP API Keys */}
-      <section className="grid grid-cols-1 gap-4 rounded-lg border border-zinc-200/80 bg-white p-5 md:grid-cols-3">
-        <div>
-          <div className="flex items-center gap-1.5">
-            <KeyRound className="h-4 w-4 text-zinc-500" strokeWidth={1.5} />
-            <h2 className="text-sm font-semibold text-zinc-900">
-              Scoped Ingestion &amp; ERP API Keys
-            </h2>
           </div>
-          <p className="mt-1 text-xs text-zinc-500">
-            Machine-to-machine <span className="font-mono">X-API-Key</span> credentials hashed with
-            SHA-256 at rest.
-          </p>
-        </div>
+        </section>
+      )}
 
-        <div className="space-y-4 md:col-span-2">
-          {role !== "admin" ? (
-            <div className="rounded-md border border-zinc-200 bg-zinc-50 px-3.5 py-2.5 text-xs text-zinc-600">
-              Admin role required to mint or revoke machine-to-machine{" "}
-              <span className="font-mono">X-API-Key</span> credentials.
+      {/* 4. Scoped Ingestion & ERP API Keys (Admin only) */}
+      {role === "admin" && (
+        <section className="grid grid-cols-1 gap-4 rounded-lg border border-zinc-200/80 bg-white p-5 md:grid-cols-3">
+          <div>
+            <div className="flex items-center gap-1.5">
+              <KeyRound className="h-4 w-4 text-zinc-500" strokeWidth={1.5} />
+              <h2 className="text-sm font-semibold text-zinc-900">
+                Scoped Ingestion &amp; ERP API Keys
+              </h2>
             </div>
-          ) : (
+            <p className="mt-1 text-xs text-zinc-500">
+              Machine-to-machine <span className="font-mono">X-API-Key</span> credentials hashed with
+              SHA-256 at rest.
+            </p>
+          </div>
+
+          <div className="space-y-4 md:col-span-2">
             <>
               <form className="flex flex-wrap items-center gap-2" onSubmit={onCreateApiKey}>
                 <input
@@ -546,9 +540,9 @@ export function SettingsView({
                 </table>
               </div>
             </>
-          )}
-        </div>
-      </section>
+          </div>
+        </section>
+      )}
     </div>
   );
 }

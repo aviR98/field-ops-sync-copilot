@@ -96,6 +96,10 @@ export default function App() {
   const role: OperatorRole = session?.user.role ?? "ops_manager";
   const bearerToken = session?.access_token ?? "";
   const operatorEmail = session?.user.email ?? "";
+  const effectiveTab: ActiveTab =
+    role === "field_tech" && (activeTab === "quarantine" || activeTab === "erp")
+      ? "telemetry"
+      : activeTab;
 
   const [metrics, setMetrics] = useState<TenantMetrics | null>(null);
   const [events, setEvents] = useState<ProcessedEventRecord[]>([]);
@@ -219,7 +223,7 @@ export default function App() {
 
   // Fetch only /metrics + data needed for the currently visible tab (with AbortController).
   const refreshActiveView = useCallback(
-    async (targetTab: ActiveTab = activeTab) => {
+    async (targetTab: ActiveTab = effectiveTab) => {
       if (!session) return;
       activeAbortRef.current?.abort();
       const controller = new AbortController();
@@ -342,11 +346,11 @@ export default function App() {
 
   useEffect(() => {
     if (!session) return;
-    void refreshActiveView(activeTab);
+    void refreshActiveView(effectiveTab);
     return () => {
       activeAbortRef.current?.abort();
     };
-  }, [session, refreshActiveView, activeTab]);
+  }, [session, refreshActiveView, effectiveTab]);
 
   const ctx: OperatorHeaders = { tenantId, role, bearerToken };
 
@@ -526,6 +530,12 @@ export default function App() {
   function handleAuthenticated(nextSession: DemoSession) {
     if (typeof window !== "undefined") {
       window.sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(nextSession));
+    }
+    if (
+      nextSession.user.role === "field_tech" &&
+      (activeTab === "quarantine" || activeTab === "erp")
+    ) {
+      switchTab("telemetry");
     }
     setSelectedEventId(null);
     setSelectedQuarantineId(null);
@@ -770,7 +780,7 @@ export default function App() {
       </a>
 
       <Sidebar
-        activeTab={activeTab}
+        activeTab={effectiveTab}
         onSelectTab={switchTab}
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
@@ -785,8 +795,9 @@ export default function App() {
 
       <div className="flex min-w-0 flex-1 flex-col">
         <Topbar
-          activeTab={activeTab}
+          activeTab={effectiveTab}
           tenantId={tenantId}
+          role={role}
           isSyncing={isSyncing}
           onTriggerQuickSearch={triggerQuickSearch}
           onOpenIngest={() => openIngestModal("hitl")}
@@ -798,8 +809,9 @@ export default function App() {
         />
 
         <main id="main-content" className="mx-auto w-full max-w-7xl flex-1 p-5 sm:p-6">
-          {activeTab === "telemetry" && (
+          {effectiveTab === "telemetry" && (
             <TelemetryView
+              role={role}
               metrics={metrics}
               events={events}
               filteredEvents={filteredEvents}
@@ -830,7 +842,7 @@ export default function App() {
             />
           )}
 
-          {activeTab === "quarantine" && (
+          {effectiveTab === "quarantine" && (
             <QuarantineView
               tenantId={tenantId}
               items={quarantineItems}
@@ -850,9 +862,10 @@ export default function App() {
             />
           )}
 
-          {activeTab === "review" && (
+          {effectiveTab === "review" && (
             <ReviewQueueView
               tenantId={tenantId}
+              role={role}
               items={reviewItems}
               confidenceCutoff={Number(cfgConfidence) || 0.85}
               financialThresholdInr={Number(cfgThresholdInr) || 50000}
@@ -860,7 +873,7 @@ export default function App() {
             />
           )}
 
-          {activeTab === "erp" && (
+          {effectiveTab === "erp" && (
             <ErpOutboxView
               tenantId={tenantId}
               jobs={erpJobs}
@@ -869,7 +882,7 @@ export default function App() {
             />
           )}
 
-          {activeTab === "settings" && (
+          {effectiveTab === "settings" && (
             <SettingsView
               tenantId={tenantId}
               role={role}
@@ -913,7 +926,7 @@ export default function App() {
             />
           )}
 
-          {activeTab === "help" && (
+          {effectiveTab === "help" && (
             <HelpView
               tenantId={tenantId}
               role={role}
@@ -925,6 +938,7 @@ export default function App() {
       </div>
 
       <InsightDrawer
+        role={role}
         event={selectedEvent}
         insight={selectedEventInsight}
         extracting={selectedEvent !== null && extractingEventId === selectedEvent.id}

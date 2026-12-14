@@ -3,6 +3,7 @@ import { FormEvent, RefObject, useMemo } from "react";
 import {
   ExtractedInsightRecord,
   HybridSearchHit,
+  OperatorRole,
   ProcessedEventRecord,
   TenantMetrics,
 } from "../api.ts";
@@ -14,6 +15,7 @@ import { CopyButton } from "./ui/CopyButton.tsx";
 import { DataTable, DataTableColumnDef } from "./ui/DataTable.tsx";
 
 interface TelemetryViewProps {
+  role: OperatorRole;
   metrics: TenantMetrics | null;
   events: ProcessedEventRecord[];
   filteredEvents: ProcessedEventRecord[];
@@ -41,6 +43,7 @@ interface TelemetryViewProps {
 }
 
 export function TelemetryView({
+  role,
   metrics,
   events,
   filteredEvents,
@@ -233,14 +236,25 @@ export function TelemetryView({
               <p className="mt-1 text-xs text-zinc-500">
                 Approve escalations and flush verified orders to Webhook or Postgres.
               </p>
-              <Button
-                variant="secondary"
-                size="sm"
-                className="mt-2.5"
-                onClick={() => onSwitchTab("erp")}
-              >
-                View ERP Outbox
-              </Button>
+              {role !== "field_tech" ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  className="mt-2.5"
+                  onClick={() => onSwitchTab("erp")}
+                >
+                  View ERP Outbox
+                </Button>
+              ) : (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  className="mt-2.5"
+                  onClick={() => onSwitchTab("review")}
+                >
+                  View HITL Queue
+                </Button>
+              )}
             </div>
           </div>
         </section>

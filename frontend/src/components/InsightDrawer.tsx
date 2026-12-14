@@ -1,5 +1,5 @@
 import { RefreshCw, Send, Sparkles } from "lucide-react";
-import { ExtractedInsightRecord, ProcessedEventRecord } from "../api.ts";
+import { ExtractedInsightRecord, OperatorRole, ProcessedEventRecord } from "../api.ts";
 import { formatInr, formatStatusLabel, formatTimestamp } from "../formatters.ts";
 import { renderHighlightedEvidence } from "./evidenceHighlight.tsx";
 import { Badge, statusToTone } from "./ui/Badge.tsx";
@@ -8,6 +8,7 @@ import { CopyButton } from "./ui/CopyButton.tsx";
 import { Drawer } from "./ui/Drawer.tsx";
 
 interface InsightDrawerProps {
+  role: OperatorRole;
   event: ProcessedEventRecord | null;
   insight: ExtractedInsightRecord | null;
   extracting: boolean;
@@ -17,6 +18,7 @@ interface InsightDrawerProps {
 }
 
 export function InsightDrawer({
+  role,
   event,
   insight,
   extracting,
@@ -41,25 +43,28 @@ export function InsightDrawer({
       footer={
         event && (
           <>
-            <Button
-              variant="secondary"
-              disabled={extracting}
-              onClick={() => onExtract(event.id, Boolean(insight))}
-            >
-              {insight ? (
-                <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
-              ) : (
-                <Sparkles className="h-3.5 w-3.5" strokeWidth={1.5} />
-              )}
-              <span>
-                {extracting
-                  ? "Extracting…"
-                  : insight
-                    ? "Re-run Extract"
-                    : "Extract Insight"}
-              </span>
-            </Button>
-            {insight &&
+            {(!insight || role !== "field_tech") && (
+              <Button
+                variant="secondary"
+                disabled={extracting}
+                onClick={() => onExtract(event.id, Boolean(insight))}
+              >
+                {insight ? (
+                  <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5" strokeWidth={1.5} />
+                )}
+                <span>
+                  {extracting
+                    ? "Extracting…"
+                    : insight
+                      ? "Re-run Extract"
+                      : "Extract Insight"}
+                </span>
+              </Button>
+            )}
+            {role !== "field_tech" &&
+              insight &&
               (insight.review_status === "auto_approved" ||
                 insight.review_status === "approved") && (
                 <Button variant="primary" onClick={onDispatchErp}>

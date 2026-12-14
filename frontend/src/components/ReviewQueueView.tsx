@@ -1,5 +1,5 @@
 import { Check, ShieldAlert, XCircle } from "lucide-react";
-import { ExtractedInsightRecord } from "../api.ts";
+import { ExtractedInsightRecord, OperatorRole } from "../api.ts";
 import { formatInr, formatStatusLabel, formatTimestamp } from "../formatters.ts";
 import { renderHighlightedEvidence } from "./evidenceHighlight.tsx";
 import { Badge, statusToTone } from "./ui/Badge.tsx";
@@ -8,6 +8,7 @@ import { CopyButton } from "./ui/CopyButton.tsx";
 
 interface ReviewQueueViewProps {
   tenantId: string;
+  role: OperatorRole;
   items: ExtractedInsightRecord[];
   confidenceCutoff?: number;
   financialThresholdInr?: number;
@@ -16,6 +17,7 @@ interface ReviewQueueViewProps {
 
 export function ReviewQueueView({
   tenantId,
+  role,
   items,
   confidenceCutoff = 0.85,
   financialThresholdInr = 50000,
@@ -128,24 +130,28 @@ export function ReviewQueueView({
                       </span>
                     </div>
 
-                    <div className="flex items-center gap-2">
-                      <Button
-                        variant="success"
-                        size="sm"
-                        onClick={() => onDecision(insight.id, "approved")}
-                      >
-                        <Check className="h-3.5 w-3.5" strokeWidth={1.75} />
-                        <span>Approve &amp; Queue ERP Sync</span>
-                      </Button>
-                      <Button
-                        variant="danger"
-                        size="sm"
-                        onClick={() => onDecision(insight.id, "rejected")}
-                      >
-                        <XCircle className="h-3.5 w-3.5" strokeWidth={1.5} />
-                        <span>Reject</span>
-                      </Button>
-                    </div>
+                    {role !== "field_tech" ? (
+                      <div className="flex items-center gap-2">
+                        <Button
+                          variant="success"
+                          size="sm"
+                          onClick={() => onDecision(insight.id, "approved")}
+                        >
+                          <Check className="h-3.5 w-3.5" strokeWidth={1.75} />
+                          <span>Approve &amp; Queue ERP Sync</span>
+                        </Button>
+                        <Button
+                          variant="danger"
+                          size="sm"
+                          onClick={() => onDecision(insight.id, "rejected")}
+                        >
+                          <XCircle className="h-3.5 w-3.5" strokeWidth={1.5} />
+                          <span>Reject</span>
+                        </Button>
+                      </div>
+                    ) : (
+                      <Badge tone="neutral">Read-Only (Manager Approval Required)</Badge>
+                    )}
                   </div>
                 </article>
               );

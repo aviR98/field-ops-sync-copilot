@@ -1,21 +1,30 @@
 import { Plus, RefreshCw, Search, Upload } from "lucide-react";
 import { ChangeEvent } from "react";
+import { OperatorRole } from "../api.ts";
 import { cn } from "../lib/utils.ts";
 import { ActiveTab } from "./Sidebar.tsx";
 import { Button } from "./ui/Button.tsx";
 
-const TAB_TITLES: Record<ActiveTab, string> = {
-  telemetry: "Live Telemetry & Search",
-  quarantine: "Dead-Letter Quarantine",
-  review: "HITL Review Queue",
-  erp: "ERP Sync Outbox",
-  settings: "Workspace & API Keys",
-  help: "Help & Role Guide",
-};
+function getTabTitle(tab: ActiveTab, role: OperatorRole): string {
+  if (tab === "settings") {
+    if (role === "admin") return "Workspace & API Keys";
+    if (role === "ops_manager") return "Workspace & Policy";
+    return "Workspace & Usage";
+  }
+  const titles: Record<Exclude<ActiveTab, "settings">, string> = {
+    telemetry: "Live Telemetry & Search",
+    quarantine: "Dead-Letter Quarantine",
+    review: "HITL Review Queue",
+    erp: "ERP Sync Outbox",
+    help: "Help & Role Guide",
+  };
+  return titles[tab];
+}
 
 interface TopbarProps {
   activeTab: ActiveTab;
   tenantId: string;
+  role: OperatorRole;
   isSyncing: boolean;
   onTriggerQuickSearch: () => void;
   onOpenIngest: () => void;
@@ -26,6 +35,7 @@ interface TopbarProps {
 export function Topbar({
   activeTab,
   tenantId,
+  role,
   isSyncing,
   onTriggerQuickSearch,
   onOpenIngest,
@@ -38,7 +48,7 @@ export function Topbar({
         <div className="flex items-center gap-2 text-[11px] font-medium text-zinc-400">
           <span className="font-mono text-zinc-500">{tenantId}</span>
           <span>/</span>
-          <span className="text-zinc-600">{TAB_TITLES[activeTab]}</span>
+          <span className="text-zinc-600">{getTabTitle(activeTab, role)}</span>
         </div>
         <h1 className="truncate text-sm font-semibold tracking-tight text-zinc-900">
           Field Ops &amp; Legacy ERP Sync Copilot
@@ -63,17 +73,19 @@ export function Topbar({
           <span>+ Ingest Event</span>
         </Button>
 
-        <label className="relative inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border border-zinc-200/90 bg-white px-3 text-[13px] font-medium text-zinc-800 shadow-xs transition-colors hover:bg-zinc-50 hover:border-zinc-300">
-          <Upload className="h-3.5 w-3.5 text-zinc-500" strokeWidth={1.5} />
-          <span>Upload CSV / JSONL</span>
-          <input
-            type="file"
-            accept=".csv,.jsonl,.json,.txt"
-            className="sr-only"
-            aria-label="Upload CSV or JSONL batch"
-            onChange={onUploadBatch}
-          />
-        </label>
+        {role !== "field_tech" && (
+          <label className="relative inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border border-zinc-200/90 bg-white px-3 text-[13px] font-medium text-zinc-800 shadow-xs transition-colors hover:bg-zinc-50 hover:border-zinc-300">
+            <Upload className="h-3.5 w-3.5 text-zinc-500" strokeWidth={1.5} />
+            <span>Upload CSV / JSONL</span>
+            <input
+              type="file"
+              accept=".csv,.jsonl,.json,.txt"
+              className="sr-only"
+              aria-label="Upload CSV or JSONL batch"
+              onChange={onUploadBatch}
+            />
+          </label>
+        )}
 
         <Button variant="secondary" size="md" onClick={onRefresh}>
           <RefreshCw

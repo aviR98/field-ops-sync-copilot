@@ -9,6 +9,7 @@ describe("Ops Control Plane E2E Flows", () => {
   beforeEach(() => {
     window.sessionStorage.clear();
     window.localStorage.clear();
+    window.history.replaceState({}, "", "/");
     const sampleInsight = {
       id: 3,
       event_id: 10,
@@ -614,5 +615,53 @@ describe("Ops Control Plane E2E Flows", () => {
       ).toBeInTheDocument()
     );
     expect(window.sessionStorage.getItem("field_ops_demo_session")).toBeNull();
+  });
+
+  it("hides higher-privilege tabs, controls, and permission rows for field_tech and ops_manager", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    // 1. Sign in as Field Technician
+    await user.click(screen.getByRole("button", { name: /Field Technician — Read\/Ingest Only/i }));
+    await waitFor(() => expect(screen.getByText("evt-ui-10")).toBeInTheDocument());
+
+    expect(screen.queryByRole("button", { name: /Dead-Letter Quarantine/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /ERP Sync Outbox/i })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Upload CSV or JSONL batch")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Help & Role Guide/i }));
+    await waitFor(() =>
+      expect(screen.getByText(/Your Field Tech Capabilities/i)).toBeInTheDocument()
+    );
+    expect(screen.queryByText(/Complete Role & Permission Matrix/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("columnheader", { name: "Ops Manager" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("columnheader", { name: "Admin" })).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/Dead-Letter Quarantine patch, replay & Bulk Auto-Heal/i)
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/Mint\/revoke X-API-Keys, manage users & revoke JWTs/i)
+    ).not.toBeInTheDocument();
+
+    // 2. Switch to Ops Manager and verify Admin-only API Keys section & Admin matrix rows are hidden
+    await user.click(screen.getByRole("button", { name: /Sign Out \/ Switch Workspace/i }));
+    await waitFor(() => expect(screen.getByText(/1-Click Demo Workspaces/i)).toBeInTheDocument());
+    await user.click(screen.getByRole("button", { name: /Ops Manager — BLR Retail/i }));
+    await waitFor(() => expect(screen.getByText("evt-ui-10")).toBeInTheDocument());
+
+    await user.click(screen.getByRole("button", { name: /Workspace & Policy/i }));
+    await waitFor(() =>
+      expect(screen.getByLabelText("Financial Escalation Threshold (INR)")).toHaveValue(50000)
+    );
+    expect(screen.queryByText(/Scoped Ingestion & ERP API Keys/i)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Help & Role Guide/i }));
+    await waitFor(() =>
+      expect(screen.getByText(/Ops Manager & Field Capabilities/i)).toBeInTheDocument()
+    );
+    expect(screen.queryByRole("columnheader", { name: "Admin" })).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/Mint\/revoke X-API-Keys, manage users & revoke JWTs/i)
+    ).not.toBeInTheDocument();
   });
 });

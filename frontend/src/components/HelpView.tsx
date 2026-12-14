@@ -97,6 +97,7 @@ const CAPABILITY_MATRIX: Array<{
   ops_manager: boolean;
   admin: boolean;
   endpoint: string;
+  minRole: OperatorRole;
 }> = [
   {
     capability: "Ingest single field event & view telemetry",
@@ -104,6 +105,7 @@ const CAPABILITY_MATRIX: Array<{
     ops_manager: true,
     admin: true,
     endpoint: "POST /ingest, GET /events, GET /metrics",
+    minRole: "field_tech",
   },
   {
     capability: "Hybrid Search (BM25 SKU + Semantic RRF)",
@@ -111,6 +113,7 @@ const CAPABILITY_MATRIX: Array<{
     ops_manager: true,
     admin: true,
     endpoint: "GET /search",
+    minRole: "field_tech",
   },
   {
     capability: "Run initial AI extraction on event",
@@ -118,6 +121,15 @@ const CAPABILITY_MATRIX: Array<{
     ops_manager: true,
     admin: true,
     endpoint: "POST /events/{id}/extract",
+    minRole: "field_tech",
+  },
+  {
+    capability: "View pending HITL Review Queue items",
+    field_tech: true,
+    ops_manager: true,
+    admin: true,
+    endpoint: "GET /review-queue",
+    minRole: "field_tech",
   },
   {
     capability: "CSV / JSONL batch upload & redacted export",
@@ -125,6 +137,7 @@ const CAPABILITY_MATRIX: Array<{
     ops_manager: true,
     admin: true,
     endpoint: "POST /ingest/batch, GET /events/export",
+    minRole: "ops_manager",
   },
   {
     capability: "Dead-Letter Quarantine patch, replay & Bulk Auto-Heal",
@@ -132,6 +145,7 @@ const CAPABILITY_MATRIX: Array<{
     ops_manager: true,
     admin: true,
     endpoint: "GET /quarantine, POST /quarantine/*",
+    minRole: "ops_manager",
   },
   {
     capability: "HITL Approve / Reject & force re-extract",
@@ -139,6 +153,7 @@ const CAPABILITY_MATRIX: Array<{
     ops_manager: true,
     admin: true,
     endpoint: "POST /review-queue/{id}/decision",
+    minRole: "ops_manager",
   },
   {
     capability: "ERP Sync Outbox dispatch & circuit breaker",
@@ -146,6 +161,7 @@ const CAPABILITY_MATRIX: Array<{
     ops_manager: true,
     admin: true,
     endpoint: "GET /erp-sync/outbox, POST /erp-sync/dispatch",
+    minRole: "ops_manager",
   },
   {
     capability: "Edit tenant thresholds, schemas, sinks & Slack alerts",
@@ -153,6 +169,7 @@ const CAPABILITY_MATRIX: Array<{
     ops_manager: true,
     admin: true,
     endpoint: "PUT /tenant/config, PUT /tenant/schemas",
+    minRole: "ops_manager",
   },
   {
     capability: "View immutable RBAC Audit Logs",
@@ -160,6 +177,7 @@ const CAPABILITY_MATRIX: Array<{
     ops_manager: true,
     admin: true,
     endpoint: "GET /audit-logs",
+    minRole: "ops_manager",
   },
   {
     capability: "Mint/revoke X-API-Keys, manage users & revoke JWTs",
@@ -167,48 +185,68 @@ const CAPABILITY_MATRIX: Array<{
     ops_manager: false,
     admin: true,
     endpoint: "/tenant/api-keys, /tenant/users, /auth/revoke",
+    minRole: "admin",
   },
 ];
 
-const PIPELINE_STAGES = [
+const ROLE_RANK: Record<OperatorRole, number> = {
+  field_tech: 1,
+  ops_manager: 2,
+  admin: 3,
+};
+
+const PIPELINE_STAGES: Array<{
+  step: string;
+  title: string;
+  icon: typeof Activity;
+  tab: ActiveTab;
+  cta: string;
+  minRole: OperatorRole;
+  body: string;
+}> = [
   {
     step: "01",
     title: "Idempotent Edge Ingestion",
     icon: Activity,
-    tab: "telemetry" as ActiveTab,
+    tab: "telemetry",
     cta: "Open Telemetry",
+    minRole: "field_tech",
     body: "Mobile scanners, field tablets, and ERP bridges post JSON, CSV, or JSONL events. Exact retries with the same idempotency_key + SHA-256 payload_hash return 200 duplicate_ignored; reusing a key with mutated content fails safely with 409 Conflict so silent overwrites never happen.",
   },
   {
     step: "02",
     title: "Zero-Loss Dead-Letter Quarantine",
     icon: AlertTriangle,
-    tab: "quarantine" as ActiveTab,
+    tab: "quarantine",
     cta: "Open Quarantine",
+    minRole: "ops_manager",
     body: "Schema-drifted legacy payloads (such as missing site_code or wrong field names) return 202 Accepted and land in Dead-Letter Quarantine instead of dropping. Fix single payloads inline or clear thousands at once with Bulk Auto-Heal rules.",
   },
   {
     step: "03",
     title: "Pre-LLM PII Redaction & Grounded AI",
     icon: Sparkles,
-    tab: "telemetry" as ActiveTab,
+    tab: "telemetry",
     cta: "Inspect Events",
+    minRole: "field_tech",
     body: "Phones, emails, and named operator/manager contacts are stripped locally into [REDACTED_PHONE], [REDACTED_EMAIL], and [REDACTED_PERSON] before text reaches any LLM (OpenAI-compatible, local Ollama, or deterministic heuristic fallback). Every extracted evidence_span must exist verbatim in redacted text.",
   },
   {
     step: "04",
     title: "Confidence & Impact HITL Triage",
     icon: CheckSquare,
-    tab: "review" as ActiveTab,
+    tab: "review",
     cta: "Open Review Queue",
+    minRole: "field_tech",
     body: "Insights below the tenant's confidence cutoff (default 85%), ungrounded spans, or high-value losses above the INR threshold (default ₹50,000) pause in HITL Review Queue with highlighted evidence and optional Slack Block Kit alerts. Clean insights auto-approve.",
   },
   {
     step: "05",
     title: "Outbox Sync, Hybrid Search & Audit Trail",
     icon: Box,
-    tab: "erp" as ActiveTab,
+    tab: "erp",
     cta: "Open ERP Outbox",
+    minRole: "ops_manager",
     body: "Approved insights queue in erp_sync_outbox protected by a per-tenant circuit breaker and deliver idempotently via HMAC-SHA256 Webhooks or PostgreSQL Upsert. All events stay searchable via tenant-isolated BM25 + Semantic RRF search and immutable Audit Logs.",
   },
 ];
@@ -216,6 +254,20 @@ const PIPELINE_STAGES = [
 export function HelpView({ tenantId, role, operatorEmail, onNavigateTab }: HelpViewProps) {
   const activeProfile = ROLE_PROFILES[role];
   const RoleIcon = role === "admin" ? ShieldCheck : role === "ops_manager" ? KeyRound : Wrench;
+  const visibleCapabilities = CAPABILITY_MATRIX.filter(
+    (row) => ROLE_RANK[role] >= ROLE_RANK[row.minRole]
+  );
+  const visibleColumns: OperatorRole[] =
+    role === "admin"
+      ? ["field_tech", "ops_manager", "admin"]
+      : role === "ops_manager"
+        ? ["field_tech", "ops_manager"]
+        : ["field_tech"];
+  const columnHeaders: Record<OperatorRole, string> = {
+    field_tech: "Field Tech",
+    ops_manager: "Ops Manager",
+    admin: "Admin",
+  };
 
   return (
     <div className="space-y-5">
@@ -309,13 +361,19 @@ export function HelpView({ tenantId, role, operatorEmail, onNavigateTab }: HelpV
                   <p className="mt-1.5 text-xs leading-relaxed text-zinc-600">{stage.body}</p>
                 </div>
                 <div className="mt-3 pt-2 border-t border-zinc-200/60">
-                  <button
-                    type="button"
-                    onClick={() => onNavigateTab(stage.tab)}
-                    className="text-xs font-medium text-zinc-800 hover:text-zinc-950 underline underline-offset-4 cursor-pointer"
-                  >
-                    {stage.cta} →
-                  </button>
+                  {ROLE_RANK[role] >= ROLE_RANK[stage.minRole] ? (
+                    <button
+                      type="button"
+                      onClick={() => onNavigateTab(stage.tab)}
+                      className="text-xs font-medium text-zinc-800 hover:text-zinc-950 underline underline-offset-4 cursor-pointer"
+                    >
+                      {stage.cta} →
+                    </button>
+                  ) : (
+                    <span className="text-[11px] font-medium text-zinc-400">
+                      Managed by Ops Manager / Admin
+                    </span>
+                  )}
                 </div>
               </div>
             );
@@ -323,14 +381,19 @@ export function HelpView({ tenantId, role, operatorEmail, onNavigateTab }: HelpV
         </div>
       </section>
 
-      {/* 3. Role Capability Comparison Matrix */}
+      {/* 3. Role Capability Matrix (Scoped to Signed-In Role) */}
       <section className="rounded-lg border border-zinc-200/80 bg-white">
         <div className="border-b border-zinc-200/80 px-5 py-3.5">
           <h2 className="text-[13px] font-semibold text-zinc-900">
-            Complete Role &amp; Permission Matrix
+            {role === "admin"
+              ? "Complete Role & Permission Matrix"
+              : role === "ops_manager"
+                ? "Ops Manager & Field Capabilities"
+                : "Your Field Tech Capabilities"}
           </h2>
           <p className="text-xs text-zinc-500">
-            Enforced server-side via JWT / OIDC, SHA-256 X-API-Key, or dev headers across every route.
+            Scoped strictly to what your current <span className="font-mono">{role}</span> role is
+            authorized to access server-side.
           </p>
         </div>
         <div className="overflow-x-auto">
@@ -338,17 +401,19 @@ export function HelpView({ tenantId, role, operatorEmail, onNavigateTab }: HelpV
             <thead className="border-b border-zinc-200/80 bg-zinc-50/80 text-[11px] font-medium text-zinc-500">
               <tr>
                 <th className="px-4 py-2.5">Capability</th>
-                <th className="px-4 py-2.5 text-center">Field Tech</th>
-                <th className="px-4 py-2.5 text-center">Ops Manager</th>
-                <th className="px-4 py-2.5 text-center">Admin</th>
+                {visibleColumns.map((colRole) => (
+                  <th key={colRole} className="px-4 py-2.5 text-center">
+                    {columnHeaders[colRole]}
+                  </th>
+                ))}
                 <th className="px-4 py-2.5">API Routes</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-zinc-200/70">
-              {CAPABILITY_MATRIX.map((row) => (
+              {visibleCapabilities.map((row) => (
                 <tr key={row.capability} className="hover:bg-zinc-50/60">
                   <td className="px-4 py-2.5 font-medium text-zinc-800">{row.capability}</td>
-                  {(["field_tech", "ops_manager", "admin"] as const).map((colRole) => {
+                  {visibleColumns.map((colRole) => {
                     const allowed = row[colRole];
                     const isCurrent = colRole === role;
                     return (
@@ -427,34 +492,67 @@ export function HelpView({ tenantId, role, operatorEmail, onNavigateTab }: HelpV
           <div className="flex items-center gap-2 border-b border-zinc-200/80 pb-3">
             <Settings className="h-4 w-4 text-zinc-600" strokeWidth={1.5} />
             <h2 className="text-[13px] font-semibold text-zinc-900">
-              Creator Familiarity &amp; Demo Walkthrough Checklist
+              {role === "field_tech"
+                ? "Field Technician Workflow Guide"
+                : "Role Walkthrough & Operational Checklist"}
             </h2>
           </div>
-          <ol className="mt-3 space-y-2 text-xs text-zinc-700">
-            <li>
-              <span className="font-semibold text-zinc-900">1. Trigger all 3 ingest paths:</span> Use{" "}
-              <span className="font-mono">+ Ingest Event</span> to test a high-value HITL escalation,
-              a routine auto-approved scan, and a drifted payload routed to Quarantine.
-            </li>
-            <li>
-              <span className="font-semibold text-zinc-900">2. Practice recovery flows:</span> Open{" "}
-              <span className="font-mono">Dead-Letter Quarantine</span> to patch one row manually or
-              clear hundreds with Bulk Auto-Heal, then approve in <span className="font-mono">HITL Review Queue</span>{" "}
-              and flush via <span className="font-mono">ERP Sync Outbox</span>.
-            </li>
-            <li>
-              <span className="font-semibold text-zinc-900">3. Verify RBAC &amp; multi-tenancy:</span> Sign
-              out and compare <span className="font-mono">field_tech</span> vs{" "}
-              <span className="font-mono">ops_manager</span> vs <span className="font-mono">admin</span>{" "}
-              (or <span className="font-mono">coldchain_west</span> vs <span className="font-mono">default_tenant</span>).
-            </li>
-            <li>
-              <span className="font-semibold text-zinc-900">4. Know your CLI verification gates:</span>{" "}
-              Run <span className="font-mono">make check</span>, <span className="font-mono">make eval</span>,{" "}
-              <span className="font-mono">make ui-test</span>, and{" "}
-              <span className="font-mono">make demo-seed</span> before demos or interviews.
-            </li>
-          </ol>
+          {role === "field_tech" ? (
+            <ol className="mt-3 space-y-2 text-xs text-zinc-700">
+              <li>
+                <span className="font-semibold text-zinc-900">1. Submit single field audits:</span>{" "}
+                Use <span className="font-mono">+ Ingest Event</span> to report stock counts, safety
+                issues, or equipment faults. Duplicate mobile retries are deduplicated automatically.
+              </li>
+              <li>
+                <span className="font-semibold text-zinc-900">2. Search past incidents:</span> Use{" "}
+                <span className="font-mono">Hybrid Search</span> (or <span className="font-mono">⌘K</span>)
+                to match exact SKU codes, site codes, or semantic incident descriptions.
+              </li>
+              <li>
+                <span className="font-semibold text-zinc-900">3. Trigger initial AI extraction:</span>{" "}
+                Click <span className="font-mono">Extract Insight</span> on any new event to scrub PII
+                and generate a grounded structured summary.
+              </li>
+              <li>
+                <span className="font-semibold text-zinc-900">4. Track escalation status:</span> Open{" "}
+                <span className="font-mono">HITL Review Queue</span> to check which high-value incidents
+                are awaiting manager sign-off.
+              </li>
+            </ol>
+          ) : (
+            <ol className="mt-3 space-y-2 text-xs text-zinc-700">
+              <li>
+                <span className="font-semibold text-zinc-900">1. Trigger all 3 ingest paths:</span> Use{" "}
+                <span className="font-mono">+ Ingest Event</span> to test a high-value HITL escalation,
+                a routine auto-approved scan, and a drifted payload routed to Quarantine.
+              </li>
+              <li>
+                <span className="font-semibold text-zinc-900">2. Practice recovery flows:</span> Open{" "}
+                <span className="font-mono">Dead-Letter Quarantine</span> to patch one row manually or
+                clear hundreds with Bulk Auto-Heal, then approve in{" "}
+                <span className="font-mono">HITL Review Queue</span> and flush via{" "}
+                <span className="font-mono">ERP Sync Outbox</span>.
+              </li>
+              {role === "admin" && (
+                <li>
+                  <span className="font-semibold text-zinc-900">3. Verify RBAC &amp; API Keys:</span>{" "}
+                  Manage scoped <span className="font-mono">X-API-Key</span> credentials in{" "}
+                  <span className="font-mono">Workspace &amp; API Keys</span> and compare{" "}
+                  <span className="font-mono">field_tech</span> vs{" "}
+                  <span className="font-mono">ops_manager</span> vs <span className="font-mono">admin</span>.
+                </li>
+              )}
+              <li>
+                <span className="font-semibold text-zinc-900">
+                  {role === "admin" ? "4." : "3."} Know your CLI verification gates:
+                </span>{" "}
+                Run <span className="font-mono">make check</span>, <span className="font-mono">make eval</span>,{" "}
+                <span className="font-mono">make ui-test</span>, and{" "}
+                <span className="font-mono">make demo-seed</span> before demos or interviews.
+              </li>
+            </ol>
+          )}
         </div>
       </section>
     </div>
