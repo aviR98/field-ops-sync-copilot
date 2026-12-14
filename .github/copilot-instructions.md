@@ -22,3 +22,9 @@ Before finishing any task:
 1. Run `make check` (`./venv/bin/ruff check .` and `./venv/bin/pytest -v`) and ensure all lint checks and tests pass with zero warnings or failures.
 2. Re-run benchmarks if ingestion, validation, or extraction code changed, and update `README.md` metrics whenever throughput, duplicate catch rate, or accuracy benchmarks improve.
 3. Never commit generated datasets (`data/*.jsonl`, `data/*.csv`), SQLite databases (`*.db`), or virtual environments (`venv/`).
+
+## Git & PR Workflow
+
+1. **Never push directly to `main`:** Keep local `user.name="Avinash R"`, `user.email="contact.avinashr98@gmail.com"`, and remote `origin="https://aviR98@github.com/aviR98/field-ops-sync-copilot.git"`. Never alter global Git config.
+2. **Feature Branches Only:** Create a descriptive feature branch from `main` (e.g., `feat/<topic>`, `fix/<topic>`, `chore/<topic>`) for every change and push only that feature branch to `origin`.
+3. **Pull Request & Manual Merge:** Always raise a Pull Request targeting `main` (or provide the GitHub PR link if `gh` CLI is unavailable) and never merge PRs automatically—leave review and merging strictly to the repository owner.
